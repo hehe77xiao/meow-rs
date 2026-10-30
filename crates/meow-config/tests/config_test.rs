@@ -996,6 +996,22 @@ async fn test_api_config_none() {
 }
 
 #[tokio::test]
+async fn test_api_config_unix_socket() {
+    // Clash Verge writes both keys; the empty TCP address must parse to
+    // None while the unix path is kept verbatim.
+    let yaml = r#"
+external-controller: ""
+external-controller-unix: /tmp/verge-mihomo.sock
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    assert!(config.api.external_controller.is_none());
+    assert_eq!(
+        config.api.external_controller_unix.as_deref(),
+        Some(std::path::Path::new("/tmp/verge-mihomo.sock"))
+    );
+}
+
+#[tokio::test]
 async fn test_dns_disabled_by_default() {
     let yaml = "";
     let config = load_config_from_str(yaml).await.unwrap();

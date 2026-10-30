@@ -257,7 +257,9 @@ pub fn ensure_listeners_supported(
 
 pub struct ApiServer {
     tunnel: Tunnel,
-    listen_addr: SocketAddr,
+    /// TCP controller address (`external-controller`); `None` when only the
+    /// unix-socket controller is configured.
+    listen_addr: Option<SocketAddr>,
     secret: Option<String>,
     /// Backing config file — `None` when the daemon was loaded via
     /// `--config-string` (persist endpoints refuse then; issue #717).
@@ -292,7 +294,7 @@ impl ApiServer {
     )]
     pub fn new(
         tunnel: Tunnel,
-        listen_addr: SocketAddr,
+        listen_addr: Option<SocketAddr>,
         secret: Option<String>,
         config_path: Option<String>,
         raw_config: Arc<RwLock<RawConfig>>,
@@ -331,7 +333,10 @@ impl ApiServer {
     /// loop should bind themselves and use [`Self::run_on`] so bind
     /// failures surface at startup instead of inside a detached task.
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let listener = tokio::net::TcpListener::bind(self.listen_addr).await?;
+        let addr = self
+            .listen_addr
+            .ok_or("run() requires an external-controller TCP address")?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
         self.run_on(listener).await
     }
 
@@ -341,9 +346,47 @@ impl ApiServer {
         &self,
         listener: tokio::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let app = self.router();
+
+        let fallback = self
+            .listen_addr
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+        let bound = listener.local_addr().unwrap_or(fallback);
+        info!("REST API listening on {bound}");
+        info!("Web UI available at http://{bound}/ui");
+        axum::serve(listener, app).await?;
+        Ok(())
+    }
+
+    /// Serve on a pre-bound Unix domain socket listener — the mihomo
+    /// `external-controller-unix` / `-ext-ctl-unix` transport Clash Verge
+    /// uses. `path` is the socket file, logged for operators.
+    ///
+    /// The secret check is skipped on this transport, mirroring mihomo:
+    /// access to the socket is gated by its filesystem permissions, and
+    /// Verge-style controllers poll `/version` before they have any token
+    /// to attach.
+    #[cfg(unix)]
+    pub async fn run_on_unix(
+        &self,
+        listener: tokio::net::UnixListener,
+        path: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let app = self.router_with_secret(None);
+        info!("REST API listening on unix socket {}", path.display());
+        axum::serve(listener, app).await?;
+        Ok(())
+    }
+
+    /// Assemble the shared router (state + routes) for either transport.
+    fn router(&self) -> axum::Router {
+        self.router_with_secret(self.secret.clone())
+    }
+
+    fn router_with_secret(&self, secret: Option<String>) -> axum::Router {
         let state = Arc::new(routes::AppState {
             tunnel: self.tunnel.clone(),
-            secret: self.secret.clone(),
+            secret,
             config_path: self.config_path.clone(),
             raw_config: Arc::clone(&self.raw_config),
             log_tx: self.log_tx.clone(),
@@ -358,13 +401,7 @@ impl ApiServer {
             provider_dialer_registry: self.provider_dialer_registry.clone(),
         });
 
-        let app = routes::create_router(state);
-
-        let bound = listener.local_addr().unwrap_or(self.listen_addr);
-        info!("REST API listening on {bound}");
-        info!("Web UI available at http://{bound}/ui");
-        axum::serve(listener, app).await?;
-        Ok(())
+        routes::create_router(state)
     }
 
     /// Validate the configured external-UI directory. Returns the path only when

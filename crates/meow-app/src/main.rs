@@ -193,6 +193,59 @@ struct Logging {
 
 type ReadyCallback = Box<dyn FnOnce() -> Result<()> + Send>;
 
+/// mihomo spells its long options with a single dash (`-ext-ctl-unix`), and
+/// frontends such as Clash Verge pass them verbatim. clap would read that as
+/// a run of combined short flags (`-e -x -t …`), so rewrite any known
+/// single-dash long name to its double-dash form before parsing. Values that
+/// are not exactly one of these names (including every one-character short
+/// flag) pass through untouched.
+fn normalize_mihomo_flags<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    const LONG_FLAGS: &[&str] = &[
+        "config",
+        "directory",
+        "test",
+        "geodata-mode",
+        "config-string",
+        "ext-ui",
+        "ext-ctl",
+        "ext-ctl-tls",
+        "ext-ctl-unix",
+        "ext-ctl-pipe",
+        "ext-ctl-routing-mark",
+        "secret",
+        "post-up",
+        "post-down",
+        "age-secret-key",
+        "no-external-plugins",
+        "version",
+        "help",
+    ];
+    args.into_iter()
+        .map(|a| {
+            let arg = a.as_ref();
+            let Some(rest) = arg.strip_prefix('-').filter(|r| !r.starts_with('-')) else {
+                return arg.to_string();
+            };
+            let (name, value) = match rest.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (rest, None),
+            };
+            if name.len() > 1 && LONG_FLAGS.contains(&name) {
+                match value {
+                    Some(value) => format!("--{name}={value}"),
+                    None => format!("--{name}"),
+                }
+            } else {
+                arg.to_string()
+            }
+        })
+        .collect()
+}
+
 fn main() -> Result<()> {
     // dhat profiler guard — must be the first local, lives for the duration of main().
     // Writes dh_out.json on drop. Active only when compiled with --features dhat-heap.
@@ -205,7 +258,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let args = Args::parse();
+    let args = Args::parse_from(normalize_mihomo_flags(std::env::args()));
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
 
     // Hard-error on unsupported flags instead of silently ignoring them.
@@ -220,9 +273,6 @@ fn main() -> Result<()> {
     }
     if args.ext_ctl_tls.is_some() {
         anyhow::bail!("--ext-ctl-tls is not yet supported");
-    }
-    if args.ext_ctl_unix.is_some() {
-        anyhow::bail!("--ext-ctl-unix is not yet supported");
     }
     if args.ext_ctl_pipe.is_some() {
         anyhow::bail!("--ext-ctl-pipe is not yet supported");
@@ -634,6 +684,10 @@ fn run_application_inner(
                 .map_err(|e| anyhow::anyhow!("--ext-ctl: invalid address '{ctl}': {e}"))?;
             config.api.external_controller = Some(addr);
             info!("External controller overridden by --ext-ctl: {addr}");
+        }
+        if let Some(ref unix_path) = args.ext_ctl_unix {
+            config.api.external_controller_unix = Some(std::path::PathBuf::from(unix_path));
+            info!("External controller unix socket overridden by --ext-ctl-unix: {unix_path}");
         }
         if let Some(ref ui) = args.ext_ui {
             config.api.external_ui = Some(std::path::PathBuf::from(ui));
@@ -1446,7 +1500,7 @@ async fn run(
     // Share the DNS config's resolver slot so runtime `set_resolver` swaps
     // reach the map's DIRECT adapters built from this slot (issue #514).
     let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
-    if config.api.external_controller.is_none() {
+    if config.api.external_controller.is_none() && config.api.external_controller_unix.is_none() {
         // No API can inspect individual connections. Keep cancellation handles
         // for cold reloads without storing their display metadata.
         tunnel.statistics().set_headless();
@@ -1790,7 +1844,7 @@ async fn run(
     // `GET /listeners` snapshot reports OS-assigned ports for `port: 0`
     // (ephemeral) listeners rather than the configured `0`.
     let mut controller_file = None;
-    if let Some(api_addr) = config.api.external_controller {
+    if config.api.external_controller.is_some() || config.api.external_controller_unix.is_some() {
         // `external-ui-url` auto-download is gated behind the optional
         // `external-ui-download` feature (it pulls in the `zip` crate, against
         // the ADR-0007 size caps). Without the feature we just hint the user to
@@ -1821,9 +1875,9 @@ async fn run(
                 }
             }
         }
-        let api_server = ApiServer::new(
+        let api_server = Arc::new(ApiServer::new(
             tunnel.clone(),
-            api_addr,
+            config.api.external_controller,
             config.api.secret.clone(),
             config_path.clone(),
             Arc::clone(&raw_config),
@@ -1836,23 +1890,51 @@ async fn run(
             config.api.external_ui.clone(),
             Arc::clone(&dns_server_handle),
             config.provider_dialer_registry.clone(),
-        );
+        ));
         // Bind eagerly like the DNS listener and the `listeners:` entries:
         // an `external-controller` failure is a hard startup error, not a
         // detached task that dies one log line deep (issue #641).
-        let socket = tokio::net::TcpListener::bind(api_addr)
-            .await
-            .map_err(|e| anyhow::anyhow!("external-controller {api_addr}: {e}"))?;
-        controller_file = publish_controller(
-            &socket,
-            config.api.secret.as_deref(),
-            config_path.as_deref(),
-        );
-        tokio::spawn(async move {
-            if let Err(e) = api_server.run_on(socket).await {
-                error!("API server error: {}", e);
+        if let Some(api_addr) = config.api.external_controller {
+            let socket = tokio::net::TcpListener::bind(api_addr)
+                .await
+                .map_err(|e| anyhow::anyhow!("external-controller {api_addr}: {e}"))?;
+            controller_file = publish_controller(
+                &socket,
+                config.api.secret.as_deref(),
+                config_path.as_deref(),
+            );
+            let api_server = Arc::clone(&api_server);
+            tokio::spawn(async move {
+                if let Err(e) = api_server.run_on(socket).await {
+                    error!("API server error: {}", e);
+                }
+            });
+        }
+        // `external-controller-unix` / `-ext-ctl-unix` (mihomo-compatible):
+        // the transport Clash Verge and nyanpasu drive the core with. A
+        // socket file left behind by a crashed core makes `bind()` fail with
+        // EADDRINUSE, so unlink first — same recovery Go's net package
+        // callers perform.
+        #[cfg(unix)]
+        if let Some(unix_path) = config.api.external_controller_unix.clone() {
+            if std::fs::symlink_metadata(&unix_path).is_ok() {
+                if let Err(e) = std::fs::remove_file(&unix_path) {
+                    warn!(
+                        "cannot remove stale controller socket {}: {e}",
+                        unix_path.display()
+                    );
+                }
             }
-        });
+            let socket = tokio::net::UnixListener::bind(&unix_path).map_err(|e| {
+                anyhow::anyhow!("external-controller-unix {}: {e}", unix_path.display())
+            })?;
+            let api_server = Arc::clone(&api_server);
+            tokio::spawn(async move {
+                if let Err(e) = api_server.run_on_unix(socket, &unix_path).await {
+                    error!("API server (unix socket) error: {}", e);
+                }
+            });
+        }
     }
 
     // TUN inbound (issue #326) — spawned from the top-level `tun:` section,
@@ -2346,10 +2428,46 @@ mod tests {
     }
 
     use super::bind_socket_addr;
+    use super::normalize_mihomo_flags;
     #[cfg(target_os = "windows")]
     use super::{run_application, Args, LogTarget, ShutdownSignal};
     #[cfg(target_os = "windows")]
     use clap::Parser;
+
+    #[test]
+    fn mihomo_single_dash_flags_get_double_dash() {
+        // Clash Verge launches the core as `... -d DIR -f FILE -ext-ctl-unix SOCK`.
+        let out = normalize_mihomo_flags([
+            "meow",
+            "-d",
+            "/tmp/dir",
+            "-f",
+            "/tmp/c.yaml",
+            "-ext-ctl-unix",
+            "/tmp/verge.sock",
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                "meow",
+                "-d",
+                "/tmp/dir",
+                "-f",
+                "/tmp/c.yaml",
+                "--ext-ctl-unix",
+                "/tmp/verge.sock",
+            ]
+        );
+    }
+
+    #[test]
+    fn mihomo_equals_form_and_passthrough() {
+        let out = normalize_mihomo_flags(["-ext-ctl=:9090", "-t", "-v", "-not-a-flag", "--test"]);
+        assert_eq!(
+            out,
+            vec!["--ext-ctl=:9090", "-t", "-v", "-not-a-flag", "--test"]
+        );
+    }
 
     #[test]
     fn ipv4_bind_address() {

@@ -655,6 +655,9 @@ pub struct ListenerConfig {
 
 pub struct ApiConfig {
     pub external_controller: Option<SocketAddr>,
+    /// Unix domain socket path for the REST API (`external-controller-unix`);
+    /// the socket is served alongside `external-controller` when both are set.
+    pub external_controller_unix: Option<std::path::PathBuf>,
     pub secret: Option<String>,
     /// Resolved directory of static files for a third-party web UI, served at
     /// `/ui` in place of the built-in panel. `None` keeps the built-in panel.
@@ -5056,6 +5059,11 @@ pub async fn build_config(
             "external-controller",
             raw.external_controller.as_deref(),
         )?,
+        external_controller_unix: raw
+            .external_controller_unix
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
         secret: raw.secret.clone(),
         external_ui,
         external_ui_url: raw

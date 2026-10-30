@@ -191,6 +191,10 @@ pub struct RawConfig {
     pub log_level: Option<String>,
     pub ipv6: Option<bool>,
     pub external_controller: Option<String>,
+    /// Path to a Unix domain socket the REST API listens on. mihomo-compatible
+    /// (`external-controller-unix`); Clash Verge-style controllers connect
+    /// through it instead of a TCP address.
+    pub external_controller_unix: Option<String>,
     /// Path to a directory of static files for a third-party web dashboard
     /// (e.g. metacubexd, yacd). When set, it is served at `/ui` instead of the
     /// built-in panel (issue #223, mihomo-compatible).

@@ -338,7 +338,7 @@ async fn config_test_does_not_run_dns_bootstrap() {
     // Verdict parity: a hostname policy entry with NO IP-literal
     // bootstrap source (default-nameserver absent, nameserver hostname-
     // only) is statically unservable — runtime warn-skips it into a "no
-    // valid nameservers" error, and `-t` must reproduce that verdict
+    // usable nameservers" error, and `-t` must reproduce that verdict
     // rather than green-light a config that cannot start.
     let bad = directory.path().join("dns-no-bootstrap-src.yaml");
     std::fs::write(
@@ -357,8 +357,9 @@ async fn config_test_does_not_run_dns_bootstrap() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        logs.contains("no valid nameservers"),
-        "failure must come from the unbootstrappable policy, not an earlier error: {logs}"
+        logs.contains("no usable nameservers") && logs.contains("policy-must-not-run.invalid"),
+        "failure must come from the unbootstrappable policy and name the value that was \
+         dropped, not an earlier error: {logs}"
     );
 }
 

@@ -11,7 +11,7 @@
 
 use crate::network::Network;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// `true` on platforms with a real [`find_process`] implementation
 /// (Linux / macOS / Windows); `false` where it is a stub that always
@@ -66,6 +66,134 @@ pub struct ProcessInfo {
     pub name: String,
     pub path: String,
     pub uid: Option<u32>,
+}
+
+/// mihomo's `find-process-mode`: how eagerly the engine looks up the owner
+/// of a flow on behalf of `/connections` and the traffic ledger.
+///
+/// Rule matching is not governed by it: a PROCESS-NAME / PROCESS-PATH / UID
+/// rule still enriches the metadata it matches against on demand
+/// (`meow_tunnel::rule_ir`), in every mode — unlike mihomo, whose `off`
+/// also blanks the name the rules compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindProcessMode {
+    /// No eager lookup at all: `/connections` keeps empty app fields and
+    /// the ledger files flows under no app.
+    Off,
+    /// The default: look up only flows whose source may be a socket of
+    /// this host — a loopback client of a listener, or this host's own
+    /// traffic through TUN / redirect / tproxy.
+    #[default]
+    Strict,
+    /// Look up every flow, including a LAN client's behind a gateway
+    /// listener. Mostly misses there, mihomo parity.
+    Always,
+}
+
+/// The codes [`FIND_PROCESS_MODE`] holds; kept as constants so the static
+/// can be initialized without a runtime call.
+const MODE_OFF: u8 = 0;
+const MODE_STRICT: u8 = 1;
+const MODE_ALWAYS: u8 = 2;
+
+impl FindProcessMode {
+    fn code(self) -> u8 {
+        match self {
+            Self::Off => MODE_OFF,
+            Self::Strict => MODE_STRICT,
+            Self::Always => MODE_ALWAYS,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            MODE_OFF => Self::Off,
+            MODE_ALWAYS => Self::Always,
+            _ => Self::Strict,
+        }
+    }
+}
+
+impl std::fmt::Display for FindProcessMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Strict => "strict",
+            Self::Always => "always",
+        })
+    }
+}
+
+/// mihomo's `Set`: the three names, in any case. Anything else is an
+/// error, as upstream's "invalid find process mode" is.
+impl std::str::FromStr for FindProcessMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "strict" => Ok(Self::Strict),
+            "always" => Ok(Self::Always),
+            other => Err(format!("invalid find process mode '{other}'")),
+        }
+    }
+}
+
+/// `find-process-mode:` of the running config. Process-wide like the
+/// traffic ledger's switches, so the lookup thread and every listener read
+/// it without threading it through the routing path.
+static FIND_PROCESS_MODE: AtomicU8 = AtomicU8::new(MODE_STRICT);
+
+/// The eager-lookup demand of this moment.
+pub fn find_process_mode() -> FindProcessMode {
+    FindProcessMode::from_code(FIND_PROCESS_MODE.load(Ordering::Relaxed))
+}
+
+/// Commit `find-process-mode:`; `strict` when a config leaves it out.
+pub fn set_find_process_mode(mode: FindProcessMode) {
+    FIND_PROCESS_MODE.store(mode.code(), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod find_process_mode_tests {
+    use super::*;
+
+    #[test]
+    fn mode_parses_mihomos_three_names_in_any_case() {
+        for (text, mode) in [
+            ("off", FindProcessMode::Off),
+            ("strict", FindProcessMode::Strict),
+            ("always", FindProcessMode::Always),
+            ("Always", FindProcessMode::Always),
+            (" STRICT ", FindProcessMode::Strict),
+        ] {
+            assert_eq!(text.parse::<FindProcessMode>(), Ok(mode), "{text}");
+        }
+        for text in ["", "auto", "true", "bogus"] {
+            assert!(
+                text.parse::<FindProcessMode>().is_err(),
+                "{text} is no mode"
+            );
+        }
+    }
+
+    #[test]
+    fn the_committed_mode_round_trips() {
+        assert_eq!(
+            find_process_mode(),
+            FindProcessMode::Strict,
+            "strict is the default"
+        );
+        for mode in [
+            FindProcessMode::Off,
+            FindProcessMode::Always,
+            FindProcessMode::Strict,
+        ] {
+            set_find_process_mode(mode);
+            assert_eq!(find_process_mode(), mode);
+            assert_eq!(mode.to_string().parse::<FindProcessMode>(), Ok(mode));
+        }
+    }
 }
 
 /// Look up the process that owns the socket bound to `local_addr`. `local_addr`

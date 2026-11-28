@@ -188,7 +188,36 @@ the task (`meow_common::dns_via_proxy_dial_scope`), and a
 hosts/cache/system instead of re-running the upstream pipeline — the
 pipeline may be waiting on the very dial the inner lookup feeds.
 
-Migration aid: `#X` on an encrypted entry that names a configured
-proxy logs a warning pointing at `?proxy=X` (mihomo-style
-`tls://8.8.8.8#PROXY` configs were silently downgraded to SNI-only
-before).
+## Addendum (0.30): the `#` fragment is mihomo's grammar
+
+`#X` on an encrypted entry used to be meow-rs's SNI override. Every
+mihomo-dialect config generator writes the tag there — Satelite emits
+`https://1.1.1.1/dns-query#proxy` — so those upstreams failed their TLS
+handshake against a server name of `proxy`. The fragment is now decoded
+the way mihomo decodes it (`config/config.go::parseNameServer`):
+`&`-separated segments, a bare token is the proxy tag, `key=value` is a
+per-entry parameter.
+
+- `https://1.1.1.1/dns-query#Main` — DoH through group `Main`, mihomo's meaning
+- `tls://8.8.8.8:853#sni=dns.google` — SNI override (meow-rs's own key; mihomo has none, it always names the URL host)
+- `https://1.1.1.1/dns-query#Main&h3=true` — tag and parameter together, mihomo's shape
+- `tls://8.8.8.8?proxy=Main` / `tls://8.8.8.8#proxy=Main` — the tag spelled by name, both legal
+- `tls://8.8.8.8?proxy=Main#sni=dns.google` — tag and SNI, no ambiguity
+
+What follows from it: the fragment is everything after the **first** `#`
+(the split Go's `url.Parse` makes), so a `?` inside it is a syntax error
+rather than a parameter section nobody asked for; one entry carries one
+tag, so `#A&B` and `#A?proxy=B` are errors; and a tag on `system` is
+ignored with a warning, because the platform's own resolvers are reached
+over the host's links (`dns/util.go::transform` ignores it too).
+
+Compatibility, once per entry: a **bare** fragment token that names no
+configured proxy, on an entry whose SNI was never set by name, keeps the
+meaning meow-rs gave it before — the SNI — with a warning naming
+`#sni=`. An explicit `proxy=` in either position never falls back: it
+states its intent, so an unknown name stays the unknown-proxy error.
+`NameServerEntry::proxy_from_fragment` is what the config layer keys that
+rule on.
+
+The migration aid this ADR used to log — "`#X` is SNI, did you mean
+`?proxy=X`?" — is gone: `#X` is the tag.

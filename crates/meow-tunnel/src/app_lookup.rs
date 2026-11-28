@@ -1,7 +1,7 @@
-//! The app of a flow from this host, for the traffic ledger, looked up off
-//! the flow's path.
+//! The app of a flow from this host, for `/connections` and the traffic
+//! ledger, looked up off the flow's path.
 //!
-//! The ledger files each flow under the app that opened it. An Android VPN
+//! Both consumers name each flow by the app that opened it. An Android VPN
 //! names it in `Metadata::process` before dispatch. Elsewhere the owner of a
 //! flow from this host (a loopback client of a listener, or this host's own
 //! traffic through the TUN device or a transparent listener) is found with
@@ -9,10 +9,16 @@
 //! process (macOS). One thread runs the lookups in turn, so a burst of
 //! flows costs one core at most and no flow waits for its app: its counters
 //! keep what it carries until the app is known. Flows from other hosts (a
-//! LAN gateway) have no app, and cost no scan.
+//! LAN gateway) have no app, and cost no scan — unless
+//! `find-process-mode: always` asks for one anyway.
+//!
+//! What the thread found is published twice: into the flow's
+//! `/connections` entry (`Statistics::publish_connection_app`), and into
+//! its ledger tag for the traffic ledger. The two are independent — the
+//! ledger can be off and the API still names the app.
 
-use crate::statistics::ConnCounters;
-use meow_common::process_lookup::PROCESS_LOOKUP_SUPPORTED;
+use crate::statistics::{AppTarget, ConnCounters};
+use meow_common::process_lookup::{FindProcessMode, PROCESS_LOOKUP_SUPPORTED};
 use meow_common::{find_process, traffic_ledger, ConnType, Metadata, Network};
 use smol_str::SmolStr;
 use std::net::{IpAddr, SocketAddr};
@@ -26,6 +32,11 @@ struct Lookup {
     network: Network,
     local: SocketAddr,
     counters: Arc<ConnCounters>,
+    /// The `/connections` entry to publish into, when the flow has one.
+    target: Option<AppTarget>,
+    /// The `find-process-mode` in force when the flow was registered:
+    /// `always` scans a LAN client's socket too.
+    mode: FindProcessMode,
 }
 
 /// The lookup thread's queue, started with the first lookup; `None` when
@@ -36,7 +47,9 @@ static LOOKUPS: OnceLock<Option<SyncSender<Lookup>>> = OnceLock::new();
 /// look it up and the flow may come from this host: from a loopback
 /// address, or through an inbound that also carries other hosts' traffic,
 /// where the lookup thread checks the source address first.
-pub(crate) fn local_socket(metadata: &Metadata) -> Option<SocketAddr> {
+/// `find-process-mode: always` asks for every flow's, gateway hosts
+/// included, and says the thread may skip that check.
+pub(crate) fn local_socket(metadata: &Metadata, mode: FindProcessMode) -> Option<SocketAddr> {
     if !PROCESS_LOOKUP_SUPPORTED || metadata.src_port == 0 {
         return None;
     }
@@ -47,8 +60,23 @@ pub(crate) fn local_socket(metadata: &Metadata) -> Option<SocketAddr> {
         || matches!(
             metadata.conn_type,
             ConnType::Tun | ConnType::Redir | ConnType::TProxy
-        );
+        )
+        || mode == FindProcessMode::Always;
     maybe_local.then(|| SocketAddr::new(ip, metadata.src_port))
+}
+
+/// Whether this flow still wants an owner looked up: its metadata names no
+/// owner, and either the traffic ledger's tag waits for one or a
+/// `/connections` entry can be published into. Decided where the flow is
+/// registered, so a flow the ledger does not file — one with no leaf
+/// policy, or any flow while the ledger is off — still gets its app.
+/// `find-process-mode: off` short-circuits the caller, not this test: the
+/// rules' own lookups do not ask the switch.
+pub(crate) fn wanted(metadata: &Metadata, ledger_waits: bool, api_entry: bool) -> bool {
+    if !metadata.process.is_empty() || !metadata.process_path.is_empty() {
+        return false;
+    }
+    ledger_waits || api_entry
 }
 
 /// The addresses of this host, the TUN device's included, as the lookup
@@ -132,12 +160,21 @@ fn interface_addresses() -> Vec<IpAddr> {
 }
 
 /// Look up the app of the flow `counters` count, from `local`, and hand it
-/// to them; no app when the queue is full.
-pub(crate) fn submit(network: Network, local: SocketAddr, counters: &Arc<ConnCounters>) {
+/// to `target`'s `/connections` entry and to them; no app when the queue
+/// is full. `mode` is the `find-process-mode` decided at registration.
+pub(crate) fn submit(
+    network: Network,
+    local: SocketAddr,
+    counters: &Arc<ConnCounters>,
+    target: Option<AppTarget>,
+    mode: FindProcessMode,
+) {
     let lookup = Lookup {
         network,
         local,
         counters: Arc::clone(counters),
+        target,
+        mode,
     };
     let Some(lookups) = LOOKUPS.get_or_init(start) else {
         counters.resolve_app(SmolStr::default());
@@ -160,19 +197,28 @@ fn start() -> Option<SyncSender<Lookup>> {
                 network,
                 local,
                 counters,
+                target,
+                mode,
             } in queue
             {
-                // No scan once the ledger or its apps went off, nor for a
-                // LAN client's flow.
-                let scan = traffic_ledger::enabled()
-                    && traffic_ledger::apps()
-                    && addresses.contains(local.ip());
+                // No scan for a LAN client's flow — this host never owned
+                // its socket — unless the config asked for every flow's.
+                let scan = mode == FindProcessMode::Always || addresses.contains(local.ip());
                 // A panic in a platform scan files the flow under no app
                 // rather than leave its counters waiting.
                 let info = scan
                     .then(|| std::panic::catch_unwind(move || find_process(network, local)))
                     .and_then(Result::ok)
                     .flatten();
+                // The API entry first, so a panel watching `/connections`
+                // sees the app; then the ledger's tag. Both are idempotent:
+                // a flow that already left the live table is patched in the
+                // recently-closed ring, an owner an inbound named itself is
+                // never overwritten, and a flow in neither store is simply
+                // left as it is.
+                if let (Some(target), Some(info)) = (&target, info.as_ref()) {
+                    target.stats.publish_connection_app(target.id, local, info);
+                }
                 let app = info
                     .map(|info| traffic_ledger::app_name(&info.name, &info.path))
                     .unwrap_or_default();
@@ -215,14 +261,18 @@ mod tests {
             conn_type: ConnType::Http,
             ..Metadata::default()
         };
-        assert_eq!(local_socket(&lan), None, "a LAN client of a listener");
+        assert_eq!(
+            local_socket(&lan, FindProcessMode::Strict),
+            None,
+            "a LAN client of a listener"
+        );
         let mapped = Metadata {
             src_ip: Some("::ffff:127.0.0.1".parse().unwrap()),
             ..lan.clone()
         };
         let expected: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         assert_eq!(
-            local_socket(&mapped),
+            local_socket(&mapped, FindProcessMode::Strict),
             PROCESS_LOOKUP_SUPPORTED.then_some(expected),
             "an IPv4 client of a dual-stack listener"
         );
@@ -231,12 +281,51 @@ mod tests {
             ..lan
         };
         assert_eq!(
-            local_socket(&tun).is_some(),
+            local_socket(&tun, FindProcessMode::Strict).is_some(),
             PROCESS_LOOKUP_SUPPORTED,
             "checked on the lookup thread"
         );
         let unbound = Metadata { src_port: 0, ..tun };
-        assert_eq!(local_socket(&unbound), None);
+        assert_eq!(local_socket(&unbound, FindProcessMode::Strict), None);
+    }
+
+    #[test]
+    fn always_asks_for_every_flows_socket() {
+        // A LAN client of a gateway listener: no scan under `strict`, one
+        // under `always`, where the lookup thread skips its own gate.
+        let lan = Metadata {
+            src_ip: Some("192.0.2.7".parse().unwrap()),
+            src_port: 50_000,
+            conn_type: ConnType::Http,
+            ..Metadata::default()
+        };
+        assert_eq!(local_socket(&lan, FindProcessMode::Strict), None);
+        let expected: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        assert_eq!(
+            local_socket(&lan, FindProcessMode::Always),
+            PROCESS_LOOKUP_SUPPORTED.then_some(expected)
+        );
+        // A flow with no source socket to look up stays unmatched whatever
+        // the mode.
+        let unbound = Metadata { src_port: 0, ..lan };
+        assert_eq!(local_socket(&unbound, FindProcessMode::Always), None);
+    }
+
+    #[test]
+    fn an_app_is_looked_up_only_while_something_waits() {
+        let mut metadata = Metadata {
+            src_ip: Some("127.0.0.1".parse().unwrap()),
+            src_port: 50_000,
+            conn_type: ConnType::Http,
+            ..Metadata::default()
+        };
+        // The ledger's tag, or an API entry, or both.
+        assert!(wanted(&metadata, true, false), "the ledger waits");
+        assert!(wanted(&metadata, false, true), "the API publishes");
+        assert!(!wanted(&metadata, false, false), "nothing waits");
+        // An inbound that named the flow — an Android VPN — needs no scan.
+        metadata.process = "com.example.app".into();
+        assert!(!wanted(&metadata, true, true));
     }
 
     #[cfg(target_os = "linux")]

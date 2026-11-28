@@ -27,10 +27,11 @@ pub enum NameServerUrl {
         path: String,
         sni: String,
         /// HTTP/3 policy for this entry: mihomo `prefer-h3` (global) and the
-        /// per-entry `?h3=` parameter both land here.
+        /// per-entry `h3=` parameter — written `#h3=` in mihomo's fragment or
+        /// `?h3=` in meow's own parameter section — both land here.
         h3: H3Policy,
     },
-    /// DNS over QUIC (RFC 9250) — `quic://host[:port][#sni]`.
+    /// DNS over QUIC (RFC 9250) — `quic://host[:port][#sni=host]`.
     Quic {
         addr: HostOrIp,
         port: u16,
@@ -40,6 +41,18 @@ pub enum NameServerUrl {
         code: ResponseCode,
         label: String,
     },
+    /// mihomo's `system`: the resolvers the operating system is configured
+    /// with, read from the platform (Linux `/etc/resolv.conf`, macOS
+    /// SystemConfiguration, …) rather than written in the config. Written
+    /// `system` or `system://`; it stands for a *set* of plain UDP:53
+    /// upstreams, re-read as the system configuration changes — see
+    /// [`crate::system_dns`].
+    ///
+    /// A proxy tag on it (`system#Main`) parses and is ignored, as upstream's
+    /// `transform` does: the system servers are reached over the host's own
+    /// links, so there is nothing to dial through a proxy. `#sni=` is refused
+    /// as it is on any non-encrypted form.
+    System,
 }
 
 /// How a `https://` nameserver uses HTTP/3.
@@ -97,7 +110,10 @@ impl fmt::Display for NameServerUrl {
         match self {
             NameServerUrl::Udp { addr, port } => write!(f, "udp://{addr}:{port}"),
             NameServerUrl::Tcp { addr, port } => write!(f, "tcp://{addr}:{port}"),
-            NameServerUrl::Tls { addr, port, sni } => write!(f, "tls://{addr}:{port}#{sni}"),
+            NameServerUrl::Tls { addr, port, sni } => {
+                write!(f, "tls://{addr}:{port}")?;
+                write_sni_fragment(f, addr, sni)
+            }
             NameServerUrl::Https {
                 addr,
                 port,
@@ -111,26 +127,67 @@ impl fmt::Display for NameServerUrl {
                     H3Policy::Force => "h3=true",
                 };
                 if param.is_empty() {
-                    write!(f, "https://{addr}:{port}{path}#{sni}")
+                    write!(f, "https://{addr}:{port}{path}")?;
                 } else {
                     let separator = h3_parameter_separator(path);
-                    write!(f, "https://{addr}:{port}{path}{separator}{param}#{sni}")
+                    write!(f, "https://{addr}:{port}{path}{separator}{param}")?;
                 }
+                write_sni_fragment(f, addr, sni)
             }
-            NameServerUrl::Quic { addr, port, sni } => write!(f, "quic://{addr}:{port}#{sni}"),
+            NameServerUrl::Quic { addr, port, sni } => {
+                write!(f, "quic://{addr}:{port}")?;
+                write_sni_fragment(f, addr, sni)
+            }
             NameServerUrl::RCode { label, .. } => write!(f, "rcode://{label}"),
+            // The literal the config wrote, so a saved config keeps saying
+            // `system` rather than freezing whatever the OS offered today.
+            NameServerUrl::System => f.write_str("system://"),
         }
     }
+}
+
+/// The `#sni=` fragment, written only when the SNI differs from the host.
+///
+/// `#sni=` is meow's spelling of mihomo's absent one (mihomo always names the
+/// URL host), and a bare `#token` is now the proxy tag — so emitting the old
+/// `#<host>` here would turn a saved config's upstream into a proxy name.
+/// An SNI that equals the host is what the parser derives anyway, so leaving
+/// it out round-trips: `tls://8.8.8.8:853` stays itself.
+fn write_sni_fragment(f: &mut fmt::Formatter<'_>, addr: &HostOrIp, sni: &str) -> fmt::Result {
+    if sni.is_empty() || sni == addr.to_string() {
+        return Ok(());
+    }
+    write!(f, "#sni={sni}")
 }
 
 /// A nameserver entry — a [`NameServerUrl`] plus an optional proxy tag
 /// telling the resolver to tunnel queries through the named proxy.
 ///
 /// See [ADR-0012](../../../../docs/adr/0012-dns-via-proxy.md) for the
-/// design (issue #67 phase 2). Plain `Udp` / `Tcp` forms take the proxy
-/// name in the `#PROXY` fragment; `Tls` / `Https` forms already use `#`
-/// for SNI, so they take it in the `?proxy=NAME` parameter section
-/// instead. Both spellings land in this same `proxy` slot.
+/// design (issue #67 phase 2). The proxy name is written mihomo's way — a
+/// bare token in the `#` fragment, on any form — and meow additionally
+/// accepts `proxy=NAME` in that fragment or in its own `?` parameter
+/// section. Every spelling lands in this same `proxy` slot.
+///
+/// `#` fragment rule [canonical — mihomo's own grammar, from
+/// `config/config.go::parseNameServer`, which every doc/test must state the
+/// same way]:
+///
+/// **The fragment is everything after the entry's first `#`, split on `&`. A
+/// bare token there is the entry's *proxy tag*
+/// (`https://dns.example/dns-query#Main`), and `key=value` is a per-entry
+/// parameter. The keys meow reads are `sni=` (the SNI override — mihomo has
+/// no spelling for SNI and always names the URL host) and `h3=`; `proxy=` is
+/// accepted as a second way to write the tag. mihomo's other per-entry
+/// parameters (`ecs=`, `ecs-override=`, `disable-ipv4=`, `disable-ipv6=`,
+/// `disable-qtype-<n>=`) parse and are reported back through
+/// [`NameServerEntry::mihomo_only_params`] rather than silently dropped, and
+/// any other key is a hard [`NameServerParseError::InvalidParams`]. Writing
+/// the same choice both in the fragment and in a `?` section
+/// (`#Main?proxy=Other`, `#h3=true?h3=false`) is a parse error, not a merge.
+/// Before this grammar a bare fragment on an encrypted entry was the SNI;
+/// the config layer still reads a tag that names no proxy as that SNI, with
+/// one warning naming the new spelling.**
 ///
 /// `?` parameter-section rule [canonical — every doc/test must state it
 /// the same way]:
@@ -139,11 +196,11 @@ impl fmt::Display for NameServerUrl {
 /// entries. Using the entry's *last* `?` as the boundary: when any
 /// `&`-separated segment of the tail is a `proxy=` key, that `?` section
 /// is a parameter section — an `&`-separated `k=v` list whose only
-/// currently-legal key is `proxy`. Key detection trims whitespace around
+/// currently-legal keys are `proxy` and `h3`. Key detection trims whitespace around
 /// the key and is ASCII case-insensitive, so `? proxy=P`, `?proxy =P`
 /// and `?Proxy=P` also mark a parameter section — then fail validation
 /// as non-canonical spellings rather than riding inside the request
-/// path. The `proxy` value is trimmed like the `#PROXY` slot and must
+/// path. The `proxy` value is trimmed like the `#` tag slot and must
 /// then be non-empty and contain no `#`/`?`/`&`; any other key is a hard
 /// [`NameServerParseError::InvalidParams`], so `?a=b&proxy=P` errors
 /// rather than silently dropping the proxy tag. When no `&`-separated
@@ -159,46 +216,63 @@ impl fmt::Display for NameServerUrl {
 pub struct NameServerEntry {
     pub url: NameServerUrl,
     pub proxy: Option<String>,
+    /// `true` when the tag was written as mihomo writes it — a bare token in
+    /// the `#` fragment — rather than as an explicit `proxy=` in either
+    /// position. Only the bare spelling is ambiguous with what `#token` meant
+    /// before this grammar (the SNI of an encrypted entry), which is the case
+    /// the config layer's compatibility rule looks at.
+    pub proxy_from_fragment: bool,
+    /// Per-entry parameters mihomo acts on that meow has no equivalent for,
+    /// as written in the `#` fragment (`ecs`, `disable-ipv4`, …). The parse
+    /// keeps them so the config layer can say once that they were ignored:
+    /// a config that says `#ecs=1.2.3.4/24` must not quietly mean something
+    /// else.
+    pub mihomo_only_params: Vec<String>,
 }
 
 impl NameServerEntry {
     pub fn plain(url: NameServerUrl) -> Self {
-        Self { url, proxy: None }
+        Self {
+            url,
+            proxy: None,
+            proxy_from_fragment: false,
+            mihomo_only_params: Vec::new(),
+        }
     }
 
     /// Parse a nameserver string, returning the parsed `NameServerUrl` plus
-    /// the optional proxy name carried by a plain-form `#PROXY` fragment or
-    /// an encrypted-form `?proxy=NAME` parameter section.
+    /// the optional proxy name. A tag lives in one of three places, in
+    /// mihomo's spelling first: a bare token in the `#` fragment
+    /// (`https://dns.example/dns-query#Main`), `proxy=NAME` in that
+    /// fragment, or `?proxy=NAME` in meow's own parameter section. All three
+    /// land in this same `proxy` slot; two of them in one entry is an error.
     pub fn parse(s: &str) -> Result<Self, NameServerParseError> {
         let s = s.trim();
         if s.is_empty() {
             return Err(NameServerParseError::EmptyInput);
         }
 
+        // mihomo decodes the `#` fragment in `config/config.go::parseNameServer`:
+        // `&`-separated segments, a bare token is the entry's proxy tag and
+        // `key=value` a per-entry parameter. Decode that up front so the URL
+        // work below sees a fragment-free base.
+        let (base, raw_fragment) = split_fragment(s);
+        let frag = decode_fragment(raw_fragment, s)?;
+
         // Only encrypted entries (`tls://`, `https://`, `quic://`) may carry
-        // a `?` parameter section; strip it here so the `#` fragment dispatch
-        // below — and `NameServerUrl::parse`'s hostname/path consumption —
-        // sees the remainder untouched. On plain forms any `?` at all is a
+        // a `?` parameter section — meow's own position for the same choices
+        // an older release documented. On plain forms any `?` at all is a
         // config bug (previously it was silently swallowed into the
         // hostname).
-        let is_encrypted_form =
-            s.starts_with("tls://") || s.starts_with("https://") || s.starts_with("quic://");
-        let mut head: Cow<'_, str> = Cow::Borrowed(s);
+        let is_encrypted_form = base.starts_with("tls://")
+            || base.starts_with("https://")
+            || base.starts_with("quic://");
+        let mut head: Cow<'_, str> = Cow::Borrowed(base);
         let mut query_proxy: Option<String> = None;
         let mut query_h3: Option<H3Policy> = None;
         if is_encrypted_form {
-            if let Some(qidx) = s.rfind('?') {
-                // mihomo writes parameters into the `#` fragment, meow-rs
-                // writes them into a `?` section — a URL can therefore carry
-                // its SNI *after* the parameters (`?h3=true#dns.google`).
-                // Split the fragment off the section before validating keys,
-                // then re-attach it ahead of the `?` so the fragment rules
-                // below see it as SNI.
-                let after = &s[qidx + 1..];
-                let (tail, trailing_frag) = match after.find('#') {
-                    Some(idx) => (&after[..idx], Some(&after[idx..])),
-                    None => (after, None),
-                };
+            if let Some(qidx) = base.rfind('?') {
+                let tail = &base[qidx + 1..];
                 // The tail is a parameter section when ANY `&`-separated
                 // segment is a known parameter key — `?a=b&proxy=P` must
                 // hard-error on the unknown `a` key below, not silently
@@ -229,7 +303,7 @@ impl NameServerEntry {
                                     "duplicate 'proxy' parameter in '{s}'"
                                 )));
                             }
-                            // Same trim as the `#PROXY` slot below:
+                            // Same trim as the bare `#` tag slot:
                             // `?proxy= P` means the proxy named `P`.
                             let val = val.trim();
                             if val.is_empty() || val.contains('#') {
@@ -247,7 +321,7 @@ impl NameServerEntry {
                                      lowercase 'h3' in '{s}'"
                                 )));
                             }
-                            if !s.starts_with("https://") {
+                            if !base.starts_with("https://") {
                                 return Err(NameServerParseError::InvalidParams(format!(
                                     "'h3' is only valid on https:// nameserver entries \
                                      (it selects HTTP/3 for DoH), got '{s}'"
@@ -294,19 +368,15 @@ impl NameServerEntry {
                         )));
                     }
                     query_proxy = proxy_value.map(str::to_string);
-                    head = match trailing_frag {
-                        Some(frag) => Cow::Owned(format!("{}{frag}", &s[..qidx])),
-                        None => Cow::Borrowed(&s[..qidx]),
-                    };
+                    head = Cow::Borrowed(&base[..qidx]);
                 }
             }
-            // Every `?` section still standing (post-strip on either
-            // branch — `head` is final here) must be parameter-key-free: a
-            // `proxy=` key stranded in an earlier `?` section — the
-            // `?proxy=P?x=1` double-`?` typo, or `?proxy=A?proxy=B`
-            // where the last `?` still tagged — would travel inside the
-            // request path and leak the proxy name to the upstream.
-            // Key-level per `?`-section, `skip(1)` so `&` inside the
+            // Every `?` section still standing (`head` is final here) must be
+            // parameter-key-free: a `proxy=` key stranded in an earlier `?`
+            // section — the `?proxy=P?x=1` double-`?` typo, or
+            // `?proxy=A?proxy=B` where the last `?` still tagged — would
+            // travel inside the request path and leak the proxy name to the
+            // upstream. Key-level per `?`-section, `skip(1)` so `&` inside the
             // path (`/p&proxy=P?x=1`) stays path material.
             if head
                 .as_ref()
@@ -319,98 +389,56 @@ impl NameServerEntry {
                     "the parameter section must be the last '?' section in '{s}'"
                 )));
             }
-            // The fragment that survives `?`-section stripping must be
-            // clean SNI material: leftover `&`/`?` is the classic mihomo
-            // `#sni&proxy=P` migration typo — under our `#`=SNI
-            // divergence it is a garbage SNI that would only fail at
-            // handshake time, so refuse it at parse time instead.
-            if let Some(hidx) = head.as_ref().find('#') {
-                let frag = &head.as_ref()[hidx + 1..];
-                if frag.contains('&') || frag.contains('?') {
-                    return Err(NameServerParseError::InvalidParams(format!(
-                        "invalid SNI fragment '#{frag}' in '{s}'"
-                    )));
-                }
-                // A DNS name never contains '=', so a fragment that does is
-                // the mihomo spelling of a per-entry parameter (`#h3=true`).
-                // `#` is SNI in meow-rs: say so instead of failing the TLS
-                // handshake on a nonsense server name later.
-                if frag.contains('=') {
-                    return Err(NameServerParseError::InvalidParams(format!(
-                        "invalid SNI fragment '#{frag}' in '{s}' — '#' is SNI on \
-                         tls://, https:// and quic:// entries; parameters go in the \
-                         '?' section (e.g. '?h3=true')"
-                    )));
-                }
-                // `#P?proxy=Q` would be read by a mihomo migrant as a
-                // second proxy tag; in meow-rs `#` is SNI, so the pair is
-                // unresolvable — a bare fragment (no `.`, proxy-name
-                // shaped) next to an explicit `?proxy=` is refused loudly.
-                // `#dns.google?proxy=P` is the intended SNI+proxy form.
-                if query_proxy.is_some() && !frag.contains('.') {
-                    return Err(NameServerParseError::InvalidParams(format!(
-                        "'#{frag}' next to '?proxy=' is ambiguous — '#' on a \
-                         tls:///https:// entry is SNI in meow-rs, so a bare \
-                         fragment reads as a second proxy tag (a config bug). \
-                         Use a dotted SNI, e.g. '#dns.google?proxy=NAME'"
-                    )));
-                }
-            }
-        } else if s.contains('?') {
+        } else if base.contains('?') {
             return Err(NameServerParseError::InvalidParams(format!(
                 "'?' parameters are only valid on tls:// / https:// / quic:// \
                  nameserver entries, got '{s}'"
             )));
         }
 
-        // Only plain forms (no scheme, `udp://`, `tcp://`) treat the `#`
-        // fragment as a proxy name. For `tls://` / `https://` the
-        // fragment is SNI — leave it intact and let NameServerUrl::parse
-        // consume it normally.
-        if !is_encrypted_form {
-            if let Some(idx) = head.as_ref().find('#') {
-                let proxy = head.as_ref()[idx + 1..].trim();
-                if proxy.is_empty() {
-                    return Err(NameServerParseError::InvalidHost(s.to_string()));
-                }
-                let url = NameServerUrl::parse(&head.as_ref()[..idx])?;
-                return Ok(Self {
-                    url,
-                    proxy: Some(proxy.to_string()),
-                });
-            }
+        // The same choice written in two positions is a contradiction, not a
+        // merge: `#Main?proxy=Other` cannot say which tag the entry means.
+        if query_proxy.is_some() && frag.proxy.is_some() {
+            return Err(NameServerParseError::InvalidParams(format!(
+                "'{s}' tags its proxy twice — a bare '#' fragment token and a \
+                 '?proxy=' parameter section; write one"
+            )));
         }
-        let url = NameServerUrl::parse(head.as_ref())?;
-        // `?h3=` only reaches here on `https://` (validated above); apply it
-        // to the parsed entry. `None` leaves the entry at `H3Policy::Off` —
-        // `dns.prefer-h3` is applied later, by the config layer, so an
-        // explicit `?h3=false` keeps overriding it.
-        let url = match query_h3 {
-            None => url,
-            Some(h3) => match url {
-                NameServerUrl::Https {
-                    addr,
-                    port,
-                    path,
-                    sni,
-                    ..
-                } => NameServerUrl::Https {
-                    addr,
-                    port,
-                    path,
-                    sni,
-                    h3,
-                },
-                other => {
-                    return Err(NameServerParseError::InvalidParams(format!(
-                        "'h3' is only valid on https:// nameserver entries, got '{other}'"
-                    )));
-                }
+        if query_h3.is_some() && frag.h3.is_some() {
+            return Err(NameServerParseError::InvalidParams(format!(
+                "'{s}' sets 'h3' twice — in the '#' fragment and in a '?' \
+                 parameter section; write one"
+            )));
+        }
+
+        // `h3` from either position lands on the entry; `None` leaves it at
+        // `H3Policy::Off`, because `dns.prefer-h3` is applied later by the
+        // config layer and an explicit `h3=false` must keep overriding it.
+        let Fragment {
+            proxy: frag_proxy,
+            bare_tag,
+            sni,
+            h3,
+            mihomo_only,
+        } = frag;
+        let url = NameServerUrl::parse_base(head.as_ref())?;
+        let url = apply_fragment(
+            url,
+            Fragment {
+                proxy: None,
+                bare_tag: false,
+                sni,
+                h3: h3.or(query_h3),
+                mihomo_only: Vec::new(),
             },
-        };
+            s,
+        )?;
+        let proxy_from_fragment = frag_proxy.is_some() && bare_tag;
         Ok(Self {
             url,
-            proxy: query_proxy,
+            proxy: query_proxy.or(frag_proxy),
+            proxy_from_fragment,
+            mihomo_only_params: mihomo_only,
         })
     }
 }
@@ -431,7 +459,9 @@ impl NameServerUrl {
             | NameServerUrl::Tls { addr, .. }
             | NameServerUrl::Https { addr, .. }
             | NameServerUrl::Quic { addr, .. } => addr,
-            NameServerUrl::RCode { .. } => return None,
+            // Nothing to name-resolve: the system's own servers are already
+            // addresses (`system://` carries no host).
+            NameServerUrl::RCode { .. } | NameServerUrl::System => return None,
         };
         match addr {
             HostOrIp::Host(h) => Some(h.as_str()),
@@ -443,7 +473,12 @@ impl NameServerUrl {
     pub fn is_plain(&self) -> bool {
         matches!(
             self,
-            NameServerUrl::Udp { .. } | NameServerUrl::Tcp { .. } | NameServerUrl::RCode { .. }
+            NameServerUrl::Udp { .. }
+                | NameServerUrl::Tcp { .. }
+                | NameServerUrl::RCode { .. }
+                // Queries to the host's own resolvers go out unencrypted,
+                // over the host's own links.
+                | NameServerUrl::System
         )
     }
 
@@ -454,28 +489,43 @@ impl NameServerUrl {
     /// - `dns.google` / `dns.google:53`  — plain UDP with hostname
     /// - `udp://host[:port]`
     /// - `tcp://host[:port]`
-    /// - `tls://host[:port][#sni]`
-    /// - `https://host[:port][/path][#sni]`
-    /// - `quic://host[:port][#sni]`
+    /// - `tls://host[:port][#sni=host]`
+    /// - `https://host[:port][/path][#sni=host][&h3=…]`
+    /// - `quic://host[:port][#sni=host]`
+    /// - `system` / `system://` — the operating system's own resolvers
+    ///
+    /// The `#` fragment is decoded by mihomo's grammar — see
+    /// [`NameServerEntry::parse`]. A bare fragment token there is mihomo's
+    /// proxy tag, and this type has no slot for a tag, so it is a hard error
+    /// rather than a silently dropped intent. Nameserver config is parsed
+    /// through [`NameServerEntry::parse`], which keeps the tag.
     pub fn parse(s: &str) -> Result<Self, NameServerParseError> {
         let s = s.trim();
         if s.is_empty() {
             return Err(NameServerParseError::EmptyInput);
         }
+        let (base, fragment) = split_fragment(s);
+        let frag = decode_fragment(fragment, s)?;
+        if let Some(tag) = frag.proxy.as_deref() {
+            return Err(NameServerParseError::InvalidParams(format!(
+                "'#{tag}' in '{s}' is mihomo's proxy tag, which a nameserver URL on its own \
+                 cannot carry; parse nameserver entries with their proxy tag intact, or spell \
+                 the SNI '#sni={tag}'"
+            )));
+        }
+        let url = Self::parse_base(base)?;
+        apply_fragment(url, frag, s)
+    }
 
-        // Split off #fragment before any URL parsing — the fragment is NOT a
-        // standard URL anchor in this context; it carries the SNI override.
-        let (s_no_frag, fragment) = match s.find('#') {
-            Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
-            None => (s, None),
-        };
-
+    /// The scheme dispatch, on the entry with its `#` fragment already split
+    /// off and no SNI or `h3` applied yet.
+    fn parse_base(s_no_frag: &str) -> Result<Self, NameServerParseError> {
         // Dispatch on scheme
         if let Some(rest) = s_no_frag.strip_prefix("tls://") {
-            return Self::parse_tls(rest, fragment);
+            return Self::parse_tls(rest);
         }
         if let Some(rest) = s_no_frag.strip_prefix("https://") {
-            return Self::parse_https(rest, fragment);
+            return Self::parse_https(rest);
         }
         if let Some(rest) = s_no_frag.strip_prefix("udp://") {
             let (addr, port) = parse_host_port(rest, 53)?;
@@ -486,10 +536,17 @@ impl NameServerUrl {
             return Ok(NameServerUrl::Tcp { addr, port });
         }
         if let Some(rest) = s_no_frag.strip_prefix("quic://") {
-            return Self::parse_quic(rest, fragment);
+            return Self::parse_quic(rest);
         }
         if let Some(rest) = s_no_frag.strip_prefix("rcode://") {
             return parse_rcode(rest);
+        }
+        // mihomo's system resolver, spelled bare (`system`) or as a scheme
+        // (`system://` — what upstream's `parsePureDNSServer` rewrites the
+        // bare form into). Must come before the bare-hostname fall-through,
+        // which would read it as a host called `system`.
+        if s_no_frag == "system" || s_no_frag == "system://" {
+            return Ok(NameServerUrl::System);
         }
         // Any other explicit scheme → unsupported
         if let Some(colon) = s_no_frag.find("://") {
@@ -510,23 +567,21 @@ impl NameServerUrl {
     }
 
     #[cfg(feature = "encrypted")]
-    fn parse_tls(rest: &str, fragment: Option<&str>) -> Result<Self, NameServerParseError> {
+    fn parse_tls(rest: &str) -> Result<Self, NameServerParseError> {
         let (addr, port) = parse_host_port(rest, 853)?;
-        let sni = match fragment {
-            Some(f) if !f.is_empty() => f.to_string(),
-            // Default SNI = the host string (IP or hostname)
-            _ => addr.to_string(),
-        };
+        // Default SNI = the host string (IP or hostname); an explicit
+        // `#sni=host` is applied by `apply_fragment`.
+        let sni = addr.to_string();
         Ok(NameServerUrl::Tls { addr, port, sni })
     }
 
     #[cfg(not(feature = "encrypted"))]
-    fn parse_tls(_rest: &str, _fragment: Option<&str>) -> Result<Self, NameServerParseError> {
+    fn parse_tls(_rest: &str) -> Result<Self, NameServerParseError> {
         Err(NameServerParseError::EncryptedFeatureDisabled)
     }
 
     #[cfg(feature = "encrypted")]
-    fn parse_https(rest: &str, fragment: Option<&str>) -> Result<Self, NameServerParseError> {
+    fn parse_https(rest: &str) -> Result<Self, NameServerParseError> {
         // Split path off the host[:port] portion. Path starts at first '/' after host.
         let (hostport, path) = match rest.find('/') {
             Some(idx) => (&rest[..idx], rest[idx..].to_string()),
@@ -540,40 +595,35 @@ impl NameServerUrl {
         };
 
         let (addr, port) = parse_host_port(hostport, 443)?;
-        let sni = match fragment {
-            Some(f) if !f.is_empty() => f.to_string(),
-            _ => addr.to_string(),
-        };
+        let sni = addr.to_string();
         Ok(NameServerUrl::Https {
             addr,
             port,
             path,
             sni,
-            // `?h3=` / `dns.prefer-h3` are applied by `NameServerEntry::parse`
-            // and the config layer; a bare `https://` entry is HTTP/1.1 DoH.
+            // `?h3=` / `#h3=` / `dns.prefer-h3` are applied by
+            // `NameServerEntry::parse` and the config layer; a bare
+            // `https://` entry is HTTP/1.1 DoH.
             h3: H3Policy::Off,
         })
     }
 
     #[cfg(not(feature = "encrypted"))]
-    fn parse_https(_rest: &str, _fragment: Option<&str>) -> Result<Self, NameServerParseError> {
+    fn parse_https(_rest: &str) -> Result<Self, NameServerParseError> {
         Err(NameServerParseError::EncryptedFeatureDisabled)
     }
 
     #[cfg(feature = "quic-dns")]
-    fn parse_quic(rest: &str, fragment: Option<&str>) -> Result<Self, NameServerParseError> {
+    fn parse_quic(rest: &str) -> Result<Self, NameServerParseError> {
         // RFC 9250 does not fix a port; 853 is the DoQ default the ecosystem
         // uses (and mihomo's `quic://` default).
         let (addr, port) = parse_host_port(rest, 853)?;
-        let sni = match fragment {
-            Some(f) if !f.is_empty() => f.to_string(),
-            _ => addr.to_string(),
-        };
+        let sni = addr.to_string();
         Ok(NameServerUrl::Quic { addr, port, sni })
     }
 
     #[cfg(not(feature = "quic-dns"))]
-    fn parse_quic(_rest: &str, _fragment: Option<&str>) -> Result<Self, NameServerParseError> {
+    fn parse_quic(_rest: &str) -> Result<Self, NameServerParseError> {
         Err(NameServerParseError::QuicNotSupported)
     }
 }
@@ -605,6 +655,176 @@ fn is_param_key_segment(kv: &str) -> bool {
 
 fn is_param_name(key: &str) -> bool {
     key.eq_ignore_ascii_case("proxy") || key.eq_ignore_ascii_case("h3")
+}
+
+/// Split a nameserver string at its `#` fragment, mihomo's way: the fragment
+/// is everything after the **first** `#` (Go's `url.Parse` puts it there).
+fn split_fragment(s: &str) -> (&str, Option<&str>) {
+    match s.find('#') {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    }
+}
+
+/// What a `#` fragment decoded into.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Fragment {
+    /// mihomo's proxy tag: a bare fragment token.
+    proxy: Option<String>,
+    /// `true` when that tag is the bare token itself (`#Main`), which is the
+    /// spelling that collides with pre-0.30 meow's SNI.
+    bare_tag: bool,
+    /// meow's SNI override, spelled `#sni=host`.
+    sni: Option<String>,
+    /// HTTP/3 policy, spelled `#h3=…` (mihomo's parameter position) or in the
+    /// `?` section (meow's own position).
+    h3: Option<H3Policy>,
+    /// Keys mihomo defines for a nameserver entry and meow has no equivalent
+    /// for — kept so the config layer can say once that they were ignored.
+    mihomo_only: Vec<String>,
+}
+
+/// Per-entry parameters mihomo acts on and meow does not (`dns/util.go`:
+/// `wrapClientWithEdns0Subnet`, `wrapClientWithDisableTypes`). Accepted so a
+/// mihomo config still loads; reported, never silently dropped.
+const MIHOMO_ONLY_PARAMS: &[&str] = &["ecs", "ecs-override", "disable-ipv4", "disable-ipv6"];
+
+fn is_mihomo_only_param(key: &str) -> bool {
+    MIHOMO_ONLY_PARAMS.contains(&key) || key.starts_with("disable-qtype-")
+}
+
+/// Decode a `#` fragment the way mihomo does (`config/config.go`
+/// `parseNameServer`): `&`-separated segments, a bare token is the entry's
+/// proxy tag and `key=value` is a per-entry parameter.
+///
+/// meow reads two of those keys — `sni=` (SNI, which mihomo has no spelling
+/// for) and `h3=` (HTTP/3) — and `proxy=`, which mihomo would leave an
+/// unused parameter. Anything else it knows about is recorded; anything
+/// unknown is a hard error, because a parameter nobody reads is a config
+/// that says one thing and does another.
+fn decode_fragment(fragment: Option<&str>, entry: &str) -> Result<Fragment, NameServerParseError> {
+    let invalid = |why: String| NameServerParseError::InvalidParams(format!("'{entry}': {why}"));
+    let Some(fragment) = fragment else {
+        return Ok(Fragment::default());
+    };
+    // A `?` cannot start a parameter section *after* the fragment: Go's
+    // `url.Parse` (which mihomo's grammar follows) keeps everything from the
+    // `#` to the end of the entry in the fragment, so `?` there is part of
+    // the fragment text. Saying so beats reading `?proxy=Q` as a parameter
+    // the config never wrote, or as part of a proxy name.
+    if fragment.contains('?') {
+        return Err(invalid(format!(
+            "'#{fragment}' cannot contain '?': the fragment runs to the end of the entry, so \
+             a parameter section must be written before it ('?proxy=NAME#sni=host') or inside \
+             it as 'proxy=NAME'"
+        )));
+    }
+    let mut out = Fragment::default();
+    for segment in fragment.split('&') {
+        if segment.is_empty() {
+            // `#Main&`, `##` — an empty segment is punctuation, not a value.
+            continue;
+        }
+        let Some((key, value)) = segment.split_once('=') else {
+            let tag = segment.trim();
+            if tag.is_empty() {
+                return Err(invalid(format!(
+                    "'#{segment}' names no proxy; a bare '#' token is mihomo's proxy tag"
+                )));
+            }
+            if out.proxy.is_some() {
+                return Err(invalid(format!(
+                    "'#{fragment}' carries more than one proxy tag; a nameserver entry has \
+                     exactly one"
+                )));
+            }
+            out.proxy = Some(tag.to_string());
+            out.bare_tag = true;
+            continue;
+        };
+        match key {
+            "sni" => {
+                if out.sni.is_some() {
+                    return Err(invalid("duplicate 'sni' parameter".to_string()));
+                }
+                let sni = value.trim();
+                if sni.is_empty() || sni.contains('#') || sni.contains('&') || sni.contains('?') {
+                    return Err(invalid(format!("invalid 'sni' value '{value}'")));
+                }
+                out.sni = Some(sni.to_string());
+            }
+            "h3" => {
+                if out.h3.is_some() {
+                    return Err(invalid("duplicate 'h3' parameter".to_string()));
+                }
+                out.h3 = Some(match value.trim() {
+                    // mihomo spells the per-entry form `&h3=true` and means
+                    // "HTTP/3 only"; meow adds `prefer` for the global
+                    // `prefer-h3` behaviour.
+                    "true" => H3Policy::Force,
+                    "false" => H3Policy::Off,
+                    "prefer" => H3Policy::Prefer,
+                    other => {
+                        return Err(invalid(format!(
+                            "invalid 'h3' value '{other}' (expected 'true', 'false' or 'prefer')"
+                        )));
+                    }
+                });
+            }
+            "proxy" => {
+                if out.proxy.is_some() {
+                    return Err(invalid("more than one proxy tag".to_string()));
+                }
+                let tag = value.trim();
+                if tag.is_empty() || tag.contains('#') || tag.contains('&') || tag.contains('?') {
+                    return Err(invalid(format!("invalid proxy name '{value}'")));
+                }
+                out.proxy = Some(tag.to_string());
+            }
+            key if is_mihomo_only_param(key) => out.mihomo_only.push(key.to_string()),
+            key => {
+                return Err(invalid(format!(
+                    "unknown '#' parameter '{key}=' (mihomo's proxy tag is the bare token, \
+                     e.g. '#Main'; meow adds 'sni=', 'h3=' and 'proxy=')"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Apply the `#`-fragment's SNI and HTTP/3 choices to a parsed URL.
+fn apply_fragment(
+    url: NameServerUrl,
+    frag: Fragment,
+    entry: &str,
+) -> Result<NameServerUrl, NameServerParseError> {
+    let invalid = |why: String| NameServerParseError::InvalidParams(format!("'{entry}': {why}"));
+    let mut url = url;
+    if let Some(sni) = frag.sni {
+        match &mut url {
+            NameServerUrl::Tls { sni: slot, .. }
+            | NameServerUrl::Https { sni: slot, .. }
+            | NameServerUrl::Quic { sni: slot, .. } => *slot = sni,
+            other => {
+                return Err(invalid(format!(
+                    "'sni=' is only valid on tls:// / https:// / quic:// entries, got '{other}'"
+                )));
+            }
+        }
+    }
+    if let Some(h3) = frag.h3 {
+        match &mut url {
+            NameServerUrl::Https { h3: slot, .. } => *slot = h3,
+            other => {
+                return Err(invalid(format!(
+                    "'h3=' is only valid on https:// entries (it selects HTTP/3 for DoH), \
+                     got '{other}'"
+                )));
+            }
+        }
+    }
+    Ok(url)
 }
 
 fn parse_rcode(s: &str) -> Result<NameServerUrl, NameServerParseError> {
@@ -727,6 +947,49 @@ mod tests {
     }
     fn host(s: &str) -> HostOrIp {
         HostOrIp::Host(s.to_string())
+    }
+
+    /// mihomo spells the system resolvers bare (`system`) or as a scheme
+    /// (`system://` — what its `parsePureDNSServer` rewrites the bare form
+    /// into). Neither may become "a UDP upstream whose hostname is
+    /// `system`", which is what a bare-hostname fall-through would do.
+    #[test]
+    fn parse_system_in_both_spellings() {
+        for input in ["system", "system://", " system "] {
+            assert_eq!(
+                NameServerUrl::parse(input).unwrap(),
+                NameServerUrl::System,
+                "'{input}' is the system resolvers, not a host named system"
+            );
+        }
+        // Display keeps a form that re-parses to the same thing, so a config
+        // saved through the API still says `system` rather than freezing
+        // whatever the OS offered at save time.
+        assert_eq!(NameServerUrl::System.to_string(), "system://");
+        assert_eq!(
+            NameServerUrl::parse(&NameServerUrl::System.to_string()).unwrap(),
+            NameServerUrl::System
+        );
+    }
+
+    #[test]
+    fn system_needs_no_bootstrap_and_carries_no_host() {
+        assert_eq!(NameServerUrl::System.needs_bootstrap(), None);
+        assert!(
+            NameServerUrl::System.is_plain(),
+            "the system resolvers are plain UDP:53, never encrypted"
+        );
+    }
+
+    /// A `#tag` on a `system` entry is mihomo's proxy tag. It parses — a
+    /// config generator that tags every nameserver it writes must not fail
+    /// on this one — and the tag is dropped when the client is built,
+    /// because the point of the entry is the host's own links.
+    #[test]
+    fn parse_system_accepts_a_proxy_tag() {
+        let entry = NameServerEntry::parse("system#Main").unwrap();
+        assert_eq!(entry.url, NameServerUrl::System);
+        assert_eq!(entry.proxy.as_deref(), Some("Main"));
     }
 
     // A1
@@ -909,11 +1172,12 @@ mod tests {
 
     // A8
     // Upstream: same function, u.Fragment branch.
-    // NOT: the '#' fragment is not a standard URL anchor; extracted manually.
+    // NOT: mihomo's fragment carries parameters as `key=value`; meow's SNI
+    // spelling there is `#sni=host` (a bare token is the proxy tag).
     #[cfg(feature = "encrypted")]
     #[test]
     fn parse_tls_explicit_sni() {
-        let url = NameServerUrl::parse("tls://8.8.8.8:853#dns.google").unwrap();
+        let url = NameServerUrl::parse("tls://8.8.8.8:853#sni=dns.google").unwrap();
         assert_eq!(
             url,
             NameServerUrl::Tls {
@@ -990,7 +1254,7 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[test]
     fn parse_https_explicit_sni_on_ip() {
-        let url = NameServerUrl::parse("https://1.1.1.1/dns-query#cloudflare-dns.com").unwrap();
+        let url = NameServerUrl::parse("https://1.1.1.1/dns-query#sni=cloudflare-dns.com").unwrap();
         assert_eq!(
             url,
             NameServerUrl::Https {
@@ -1007,7 +1271,8 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[test]
     fn parse_https_hostname_sni_override() {
-        let url = NameServerUrl::parse("https://dns.google/dns-query#override.example").unwrap();
+        let url =
+            NameServerUrl::parse("https://dns.google/dns-query#sni=override.example").unwrap();
         match &url {
             NameServerUrl::Https { addr, sni, .. } => {
                 assert_eq!(addr, &host("dns.google"));
@@ -1060,7 +1325,7 @@ mod tests {
         );
         // Explicit port + SNI override, mirroring the DoT/DoH spelling.
         assert_eq!(
-            NameServerUrl::parse("quic://[::1]:8853#dns.adguard.com").unwrap(),
+            NameServerUrl::parse("quic://[::1]:8853#sni=dns.adguard.com").unwrap(),
             NameServerUrl::Quic {
                 addr: HostOrIp::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
                 port: 8853,
@@ -1142,16 +1407,82 @@ mod tests {
         }
     }
 
-    /// `#h3=true` is the mihomo spelling of a per-entry parameter; `#` is SNI
-    /// here, so the fragment is refused with the fix spelled out.
+    /// `#h3=true` is mihomo's spelling of a per-entry parameter, and the
+    /// fragment is now decoded with that grammar: it sets the HTTP/3 policy
+    /// rather than becoming a server name.
     #[test]
     #[cfg(feature = "encrypted")]
-    fn entry_h3_in_fragment_is_refused() {
-        match NameServerEntry::parse("https://dns.google/dns-query#h3=true") {
+    fn entry_h3_in_fragment_is_a_parameter() {
+        let entry = NameServerEntry::parse("https://dns.google/dns-query#h3=true").unwrap();
+        assert_eq!(
+            entry.url,
+            NameServerUrl::Https {
+                addr: host("dns.google"),
+                port: 443,
+                path: "/dns-query".to_string(),
+                sni: "dns.google".to_string(),
+                h3: H3Policy::Force,
+            }
+        );
+        // A tag and a parameter in one fragment, mihomo's own combination.
+        let entry = NameServerEntry::parse("https://dns.google/dns-query#Main&h3=prefer").unwrap();
+        assert_eq!(entry.proxy.as_deref(), Some("Main"));
+        assert!(matches!(
+            entry.url,
+            NameServerUrl::Https {
+                h3: H3Policy::Prefer,
+                ..
+            }
+        ));
+        // An unknown parameter is refused: a parameter nobody reads is a
+        // config that says one thing and does another.
+        match NameServerEntry::parse("https://dns.google/dns-query#spof=1") {
             Err(NameServerParseError::InvalidParams(msg)) => {
-                assert!(msg.contains("'?' section"), "got: {msg}");
+                assert!(msg.contains("unknown '#' parameter 'spof='"), "got: {msg}");
             }
             other => panic!("must be InvalidParams, got {other:?}"),
+        }
+        // mihomo acts on these and meow does not: they parse, and say so.
+        let entry =
+            NameServerEntry::parse("https://dns.google/dns-query#Main&ecs=1.2.3.4/24").unwrap();
+        assert_eq!(entry.mihomo_only_params, vec!["ecs".to_string()]);
+        assert_eq!(entry.proxy.as_deref(), Some("Main"));
+    }
+
+    /// A bare fragment token is mihomo's proxy tag on every form. A URL on
+    /// its own has no slot for a tag, so `NameServerUrl::parse` refuses it
+    /// instead of dropping the intent.
+    #[test]
+    #[cfg(feature = "encrypted")]
+    fn bare_fragment_token_is_the_proxy_tag() {
+        let entry = NameServerEntry::parse("https://1.1.1.1/dns-query#proxy").unwrap();
+        assert_eq!(entry.proxy.as_deref(), Some("proxy"));
+        assert!(
+            entry.proxy_from_fragment,
+            "a bare token is mihomo's spelling, which is the ambiguous one"
+        );
+        assert_eq!(
+            entry.url,
+            NameServerUrl::Https {
+                addr: ip4(1, 1, 1, 1),
+                port: 443,
+                path: "/dns-query".to_string(),
+                // The host, as mihomo names it — the tag is not a server name.
+                sni: "1.1.1.1".to_string(),
+                h3: H3Policy::Off,
+            }
+        );
+        match NameServerUrl::parse("https://1.1.1.1/dns-query#proxy") {
+            Err(NameServerParseError::InvalidParams(msg)) => {
+                assert!(msg.contains("proxy tag"), "got: {msg}");
+            }
+            other => panic!("must be InvalidParams, got {other:?}"),
+        }
+        // The explicit spelling is never ambiguous, in either position.
+        for s in ["tls://8.8.8.8?proxy=Main", "tls://8.8.8.8#proxy=Main"] {
+            let entry = NameServerEntry::parse(s).unwrap();
+            assert_eq!(entry.proxy.as_deref(), Some("Main"), "{s}");
+            assert!(!entry.proxy_from_fragment, "{s} states its tag by name");
         }
     }
 
@@ -1170,12 +1501,15 @@ mod tests {
                 sni: "dns.adguard.com".to_string(),
             }
         );
-        let entry = NameServerEntry::parse("quic://1.1.1.1:8853#cloudflare-dns.com").unwrap();
+        let entry = NameServerEntry::parse("quic://1.1.1.1:8853#sni=cloudflare-dns.com").unwrap();
         assert_eq!(entry.proxy, None);
         assert_eq!(
             entry.url.to_string(),
-            "quic://1.1.1.1:8853#cloudflare-dns.com"
+            "quic://1.1.1.1:8853#sni=cloudflare-dns.com"
         );
+        // The tag spelling, in mihomo's position.
+        let entry = NameServerEntry::parse("quic://1.1.1.1:8853#JP").unwrap();
+        assert_eq!(entry.proxy.as_deref(), Some("JP"));
     }
 
     /// Display renders the h3 policy, so labels and API output keep it.
@@ -1184,26 +1518,30 @@ mod tests {
     fn display_renders_h3_policy() {
         for (raw, shown) in [
             (
-                "https://1.1.1.1/dns-query?h3=true#cloudflare-dns.com",
-                "https://1.1.1.1:443/dns-query?h3=true#cloudflare-dns.com",
+                "https://1.1.1.1/dns-query?h3=true#sni=cloudflare-dns.com",
+                "https://1.1.1.1:443/dns-query?h3=true#sni=cloudflare-dns.com",
             ),
             (
                 "https://1.1.1.1/dns-query?h3=prefer",
-                "https://1.1.1.1:443/dns-query?h3=prefer#1.1.1.1",
+                "https://1.1.1.1:443/dns-query?h3=prefer",
             ),
+            ("https://1.1.1.1/dns-query", "https://1.1.1.1:443/dns-query"),
+            // The parameter also spells itself in the fragment, which is
+            // where mihomo puts it.
             (
-                "https://1.1.1.1/dns-query",
-                "https://1.1.1.1:443/dns-query#1.1.1.1",
+                "https://1.1.1.1/dns-query#h3=prefer",
+                "https://1.1.1.1:443/dns-query?h3=prefer",
             ),
             // A DoH path that carries its own query string needs a *new* `?`
             // section — the parser reads the last `?` tail as the parameter
             // section, and `&` would fold `x=1` into it as an unknown key.
             (
                 "https://1.1.1.1/dns-query?x=1?h3=prefer",
-                "https://1.1.1.1:443/dns-query?x=1?h3=prefer#1.1.1.1",
+                "https://1.1.1.1:443/dns-query?x=1?h3=prefer",
             ),
         ] {
-            let url = NameServerEntry::parse(raw).unwrap().url;
+            let entry = NameServerEntry::parse(raw).unwrap();
+            let url = entry.url;
             assert_eq!(url.to_string(), shown, "{raw}");
             // Display is what warning messages and the API report, so it must
             // re-parse to the same entry.
@@ -1296,10 +1634,10 @@ mod tests {
         assert_eq!(udp.needs_bootstrap(), None);
         #[cfg(feature = "encrypted")]
         {
-            let tls = NameServerUrl::parse("tls://8.8.8.8:853#dns.google").unwrap();
+            let tls = NameServerUrl::parse("tls://8.8.8.8:853#sni=dns.google").unwrap();
             assert_eq!(tls.needs_bootstrap(), None);
             let https =
-                NameServerUrl::parse("https://1.1.1.1/dns-query#cloudflare-dns.com").unwrap();
+                NameServerUrl::parse("https://1.1.1.1/dns-query#sni=cloudflare-dns.com").unwrap();
             assert_eq!(https.needs_bootstrap(), None);
         }
     }
@@ -1321,11 +1659,12 @@ mod tests {
             &[
                 "udp://8.8.8.8:53",
                 "tcp://8.8.8.8:53",
-                "tls://dns.google:853#dns.google",
-                "https://cloudflare-dns.com:443/dns-query#cloudflare-dns.com",
+                "tls://dns.google:853#sni=dns.google",
+                "https://cloudflare-dns.com:443/dns-query#sni=cloudflare-dns.com",
+                "system://",
             ]
         } else {
-            &["udp://8.8.8.8:53", "tcp://8.8.8.8:53"]
+            &["udp://8.8.8.8:53", "tcp://8.8.8.8:53", "system://"]
         };
         for s in cases {
             let url = NameServerUrl::parse(s).unwrap();
@@ -1403,21 +1742,48 @@ mod tests {
 
     #[test]
     #[cfg(feature = "encrypted")]
-    fn entry_tls_fragment_is_sni_not_proxy() {
-        // For tls:// the `#` is SNI per the existing parser; the
-        // NameServerEntry layer must NOT steal that fragment as a proxy
-        // name — the proxy slot for encrypted entries is the implemented
-        // `?proxy=NAME` parameter section (ADR-0012).
-        let e = NameServerEntry::parse("tls://1.1.1.1:853#dns.google").unwrap();
+    fn entry_tls_fragment_is_the_proxy_tag() {
+        // mihomo's grammar for every form: a bare fragment token is the
+        // proxy tag, and SNI has its own spelling (`#sni=`).
+        let e = NameServerEntry::parse("tls://1.1.1.1:853#Main").unwrap();
+        assert_eq!(e.proxy.as_deref(), Some("Main"));
+        assert_eq!(
+            e.url,
+            NameServerUrl::Tls {
+                addr: ip4(1, 1, 1, 1),
+                port: 853,
+                sni: "1.1.1.1".to_string(),
+            }
+        );
+        let e = NameServerEntry::parse("tls://1.1.1.1:853#sni=dns.google").unwrap();
         assert!(e.proxy.is_none());
-        assert!(matches!(e.url, NameServerUrl::Tls { .. }));
+        assert_eq!(
+            e.url,
+            NameServerUrl::Tls {
+                addr: ip4(1, 1, 1, 1),
+                port: 853,
+                sni: "dns.google".to_string(),
+            }
+        );
     }
 
     #[test]
     fn entry_empty_proxy_tag_errors() {
-        // `1.1.1.1#` with nothing after the # is a typo, not "no proxy."
-        let err = NameServerEntry::parse("1.1.1.1#").unwrap_err();
-        assert!(matches!(err, NameServerParseError::InvalidHost(_)));
+        // `1.1.1.1#` with nothing after the # is mihomo's empty fragment: no
+        // tag, not an error (Go's `strings.Split("", "&")` yields one empty
+        // piece, which names no proxy either).
+        let e = NameServerEntry::parse("1.1.1.1#").unwrap();
+        assert_eq!(e.proxy, None);
+        // What *is* an error: a tag written twice, in either spelling.
+        for s in ["1.1.1.1#A&B", "tls://8.8.8.8#A&proxy=B"] {
+            assert!(
+                matches!(
+                    NameServerEntry::parse(s),
+                    Err(NameServerParseError::InvalidParams(_))
+                ),
+                "{s} must be InvalidParams"
+            );
+        }
     }
 
     // ─── `?proxy=` parameter section (ADR-0012, issue #67 phase 2) ──────
@@ -1437,7 +1803,7 @@ mod tests {
     #[test]
     #[cfg(feature = "encrypted")]
     fn entry_tls_query_proxy_with_sni() {
-        let e = NameServerEntry::parse("tls://8.8.8.8#dns.google?proxy=PROXY-JP").unwrap();
+        let e = NameServerEntry::parse("tls://8.8.8.8?proxy=PROXY-JP#sni=dns.google").unwrap();
         assert_eq!(e.proxy.as_deref(), Some("PROXY-JP"));
         assert_eq!(
             e.url,
@@ -1485,9 +1851,10 @@ mod tests {
     #[test]
     #[cfg(feature = "encrypted")]
     fn entry_https_sni_path_and_proxy() {
-        let e =
-            NameServerEntry::parse("https://1.1.1.1/dns-query#cloudflare-dns.com?proxy=PROXY-JP")
-                .unwrap();
+        let e = NameServerEntry::parse(
+            "https://1.1.1.1/dns-query?proxy=PROXY-JP#sni=cloudflare-dns.com",
+        )
+        .unwrap();
         assert_eq!(e.proxy.as_deref(), Some("PROXY-JP"));
         assert_eq!(
             e.url,
@@ -1610,13 +1977,17 @@ mod tests {
     #[test]
     #[cfg(feature = "encrypted")]
     fn entry_tls_fragment_and_query_proxy_conflict_errors() {
-        // `#P` next to `?proxy=` is a bare fragment — under `#`=SNI
-        // semantics it is indistinguishable from a second proxy tag, so
-        // it is a config bug, not an SNI.
+        // A bare fragment token *is* the proxy tag, so a tag in both
+        // positions is a contradiction — however the fragment token is
+        // shaped, including a dotted one that reads like a server name.
         for s in [
             "tls://8.8.8.8#P?proxy=Q",
             "tls://8.8.8.8#PROXY?proxy=Q",
             "https://1.1.1.1/dns-query#P?proxy=Q",
+            "tls://8.8.8.8#dns.google?proxy=Q",
+            "tls://8.8.8.8?proxy=Q#P",
+            "tls://8.8.8.8#A&B",
+            "tls://8.8.8.8#proxy=A&proxy=B",
         ] {
             assert!(
                 matches!(
@@ -1626,8 +1997,21 @@ mod tests {
                 "{s} must be InvalidParams"
             );
         }
-        // A dotted SNI is unambiguous — stays legal.
-        let e = NameServerEntry::parse("tls://8.8.8.8#dns.google?proxy=Q").unwrap();
+        // Two tags written in the same place name the fix.
+        for (s, hint) in [
+            ("tls://8.8.8.8?proxy=Q#P", "tags its proxy twice"),
+            ("tls://8.8.8.8#A&B", "more than one proxy tag"),
+        ] {
+            match NameServerEntry::parse(s) {
+                Err(NameServerParseError::InvalidParams(msg)) => {
+                    assert!(msg.contains(hint), "{s} must say {hint}; got: {msg}");
+                }
+                other => panic!("{s} must be InvalidParams, got {other:?}"),
+            }
+        }
+        // The unambiguous spelling: SNI named as such in the fragment, tag in
+        // the `?` section.
+        let e = NameServerEntry::parse("tls://8.8.8.8?proxy=Q#sni=dns.google").unwrap();
         assert_eq!(e.proxy.as_deref(), Some("Q"));
     }
 
@@ -1667,7 +2051,7 @@ mod tests {
             "tls://8.8.8.8?PROXY=P",
             "tls://8.8.8.8?pRoXy=P",
             "https://h/dns-query?Proxy=P", // was the silent path leak
-            "tls://8.8.8.8#dns.google?Proxy=P", // SNI + variant
+            "tls://8.8.8.8?Proxy=P#sni=dns.google", // SNI + variant
             "https://h?Proxy=P",           // pins the InvalidHost → InvalidParams flip
         ] {
             match NameServerEntry::parse(s) {
@@ -1731,18 +2115,19 @@ mod tests {
 
     #[test]
     #[cfg(feature = "encrypted")]
-    fn entry_tls_fragment_sni_without_proxy_unchanged() {
-        // `#dns.google` alone keeps its SNI meaning — the divergence from
-        // mihomo (which reads it as a proxy name) is documented, not
-        // silently flipped.
+    fn entry_tls_bare_fragment_without_known_proxies_is_still_a_tag() {
+        // The parser has no proxy registry, so it reads mihomo's grammar
+        // literally: `#PROXY` is a tag. Reading a tag that names no proxy as
+        // the SNI it used to mean is the config layer's compatibility rule,
+        // with a warning naming the new spelling (`resolve_fragment_tags`).
         let e = NameServerEntry::parse("tls://8.8.8.8#PROXY").unwrap();
-        assert!(e.proxy.is_none());
+        assert_eq!(e.proxy.as_deref(), Some("PROXY"));
         assert_eq!(
             e.url,
             NameServerUrl::Tls {
                 addr: ip4(8, 8, 8, 8),
                 port: 853,
-                sni: "PROXY".to_string(),
+                sni: "8.8.8.8".to_string(),
             }
         );
     }
@@ -1820,8 +2205,6 @@ mod tests {
             "https://h/p?proxy =P?x=1",
             "https://h/p?x=1&proxy =P?y=2",
             "tls://8.8.8.8?proxy=P?x=1",
-            // the median arm fires before the fragment check
-            "tls://8.8.8.8#dns.google?proxy=P?x=1",
         ] {
             match NameServerEntry::parse(s) {
                 Err(NameServerParseError::InvalidParams(msg)) => assert!(
@@ -1830,6 +2213,14 @@ mod tests {
                 ),
                 other => panic!("{s} must be InvalidParams, got {other:?}"),
             }
+        }
+        // A `?` section written *after* the fragment never becomes one: Go
+        // keeps it inside the fragment, so the fragment says so.
+        match NameServerEntry::parse("tls://8.8.8.8#dns.google?proxy=P?x=1") {
+            Err(NameServerParseError::InvalidParams(msg)) => {
+                assert!(msg.contains("cannot contain '?'"), "got: {msg}");
+            }
+            other => panic!("must be InvalidParams, got {other:?}"),
         }
     }
 

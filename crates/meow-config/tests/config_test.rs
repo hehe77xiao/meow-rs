@@ -3321,6 +3321,52 @@ async fn test_tcp_idle_timeout_zero_disables() {
     assert_eq!(config.general.tcp_idle_timeout, None);
 }
 
+// ─── find-process-mode (how eagerly a flow's owner is looked up) ────────────
+
+/// The key absent is mihomo's default: `strict`, which resolves only flows
+/// whose source may be a socket of this host.
+#[tokio::test]
+async fn test_find_process_mode_defaults_to_strict() {
+    let config = load_config_from_str("mixed-port: 7890\n").await.unwrap();
+    assert_eq!(
+        config.general.find_process_mode,
+        meow_common::FindProcessMode::Strict
+    );
+    assert_eq!(config.raw.find_process_mode, None, "kept as written");
+}
+
+/// The three names, in any case, as upstream's `Set` accepts them.
+#[tokio::test]
+async fn test_find_process_mode_accepts_mihomos_names() {
+    use meow_common::FindProcessMode;
+    for (text, expected) in [
+        ("off", FindProcessMode::Off),
+        ("strict", FindProcessMode::Strict),
+        ("always", FindProcessMode::Always),
+        ("ALWAYS", FindProcessMode::Always),
+        ("\" strict \"", FindProcessMode::Strict),
+    ] {
+        let yaml = format!("find-process-mode: {text}\n");
+        let config = load_config_from_str(&yaml)
+            .await
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(config.general.find_process_mode, expected, "{text}");
+    }
+}
+
+/// Anything else is a hard config error, as mihomo's "invalid find process
+/// mode" is: an operator who typos `off` must not keep paying for a scan of
+/// every process on every flow.
+#[tokio::test]
+async fn test_find_process_mode_rejects_unknown_value() {
+    let Err(error) = load_config_from_str("find-process-mode: bogus\n").await else {
+        panic!("no such mode");
+    };
+    let error = error.to_string();
+    assert!(error.contains("find-process-mode"), "{error}");
+    assert!(error.contains("bogus"), "{error}");
+}
+
 /// `tcp-keepalive: false` resolves `enabled: false` (the config-level kill
 /// switch); parameter keys set alongside it take the warn path but still
 /// resolve to the configured values.

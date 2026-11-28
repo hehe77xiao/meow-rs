@@ -6,6 +6,7 @@ use meow_dns::fakeip::{FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store
 use meow_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
+use meow_dns::system_dns::Avoid;
 use meow_dns::upstream::{NameServerEntry, NameServerUrl};
 use meow_dns::{DnsClient, HostOrIp, Resolver};
 use meow_rules::{DomainKeyDefect, RuleSet, RuleSetBehavior};
@@ -70,26 +71,34 @@ pub async fn parse_dns(
     // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
     // so an entry that spells its own `?h3=` keeps the last word.
     let prefer_h3 = dns.prefer_h3.unwrap_or(false);
-    let main_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.nameserver.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
-    let fallback_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.fallback.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
-    let default_ns_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.default_nameserver.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
-    let proxy_ns_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.proxy_server_nameserver.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
-    let direct_ns_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.direct_nameserver.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
+    let main_urls = parse_nameserver_entries(
+        &prefer_h3_list(dns.nameserver.as_deref().unwrap_or(&[]), prefer_h3),
+        proxy_registry,
+        "dns.nameserver",
+    )?;
+    let fallback_urls = parse_nameserver_entries(
+        &prefer_h3_list(dns.fallback.as_deref().unwrap_or(&[]), prefer_h3),
+        proxy_registry,
+        "dns.fallback",
+    )?;
+    let default_ns_urls = parse_nameserver_entries(
+        &prefer_h3_list(dns.default_nameserver.as_deref().unwrap_or(&[]), prefer_h3),
+        proxy_registry,
+        "dns.default-nameserver",
+    )?;
+    let proxy_ns_urls = parse_nameserver_entries(
+        &prefer_h3_list(
+            dns.proxy_server_nameserver.as_deref().unwrap_or(&[]),
+            prefer_h3,
+        ),
+        proxy_registry,
+        "dns.proxy-server-nameserver",
+    )?;
+    let direct_ns_urls = parse_nameserver_entries(
+        &prefer_h3_list(dns.direct_nameserver.as_deref().unwrap_or(&[]), prefer_h3),
+        proxy_registry,
+        "dns.direct-nameserver",
+    )?;
 
     // The same `prefer-h3` rewrite for `nameserver-policy` values, which are
     // URL strings until the policy builder parses them. Computed *before* the
@@ -172,6 +181,26 @@ pub async fn parse_dns(
     };
 
     let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
+
+    // A `system` nameserver must never be pointed back at meow itself: its
+    // own DNS listener would answer its own query, and with TUN +
+    // `dns-hijack` the guard installs a fake-IP address as the OS resolver
+    // (`meow-listener/src/tun/dns.rs`), which the platform read then hands
+    // straight back. mihomo's `IsSystemDnsBlacklisted`; the fake-IP range
+    // covers the TUN half because the addresses the guard installs are pool
+    // reservations.
+    //
+    // Only a listener on the DNS port can collide with a system resolver,
+    // because a system read always names port 53: `dns.listen: 127.0.0.1:18053`
+    // next to systemd-resolved on `127.0.0.53:53` must not disable the real
+    // one. A wildcard listener is not expanded into "every local address" —
+    // the same reason mihomo blacklists the addresses it installs rather than
+    // a range.
+    meow_dns::system_dns::set_system_dns_avoid(system_dns_avoid_for(
+        listen_addr,
+        mode,
+        dns.fake_ip_range.as_deref(),
+    ));
     let mut hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
 
     if use_hosts && use_system_hosts {
@@ -350,6 +379,41 @@ pub async fn parse_dns(
         enabled: true,
         proxy_resolver,
     })
+}
+
+/// What a `system` nameserver must never be pointed at, for this config.
+///
+/// meow's own DNS listener would answer its own query, and with TUN +
+/// `dns-hijack` the guard installs a fake-IP address as the OS resolver
+/// (`meow-listener/src/tun/dns.rs`), which the platform read then hands
+/// straight back. mihomo's `IsSystemDnsBlacklisted`; the fake-IP range covers
+/// the TUN half because the addresses the guard installs are pool
+/// reservations, and the guard only installs them in fake-IP mode.
+///
+/// Only a listener on the DNS port can collide with a system resolver,
+/// because a system read always names port 53: `dns.listen: 127.0.0.1:18053`
+/// next to systemd-resolved on `127.0.0.53:53` must not disable the real one.
+/// A wildcard listener is not expanded into "every local address" — the same
+/// reason mihomo blacklists the addresses it installs rather than a range.
+fn system_dns_avoid_for(
+    listen: Option<SocketAddr>,
+    mode: DnsMode,
+    fake_ip_range: Option<&str>,
+) -> Vec<Avoid> {
+    let mut avoid = Vec::new();
+    if let Some(listen) = listen.filter(|a| a.port() == 53) {
+        avoid.push(Avoid::Ip(listen.ip()));
+    }
+    if mode == DnsMode::FakeIp {
+        let range = fake_ip_range.unwrap_or(DEFAULT_FAKE_IP_RANGE_V4);
+        match range.parse::<ipnet::IpNet>() {
+            Ok(net) => avoid.push(Avoid::Range(net)),
+            // `install_fakeip` reports the same defect fatally downstream;
+            // here a bad range must not hide the listener entry.
+            Err(e) => warn!("dns.fake-ip-range '{range}' is not a valid CIDR: {e}"),
+        }
+    }
+    avoid
 }
 
 async fn install_fakeip(
@@ -565,8 +629,8 @@ fn prefer_h3_url(raw: &str, prefer_h3: bool) -> String {
     if !trimmed.starts_with("https://") || has_h3_parameter(trimmed) {
         return raw.to_string();
     }
-    // Keep the `#sni` fragment last: the parameter section belongs to the
-    // URL, the fragment to meow-rs's SNI override.
+    // Keep the `#` fragment last: the parameter section belongs to the URL,
+    // the fragment to mihomo's tag-and-parameter list.
     let (head, fragment) = match trimmed.find('#') {
         Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
         None => (trimmed, ""),
@@ -627,14 +691,114 @@ fn prefer_h3_policy_map(
 
 /// Parse nameserver strings into `NameServerEntry`s — every entry must
 /// parse or load fails. No silent warn-and-drop.
-fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, anyhow::Error> {
-    servers
+///
+/// A bare `#token` that names no proxy in `registry` is then read as the SNI
+/// it meant before this grammar — see [`resolve_fragment_tags`]. `list` names
+/// the config key in that warning.
+fn parse_nameserver_entries(
+    servers: &[String],
+    registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
+    list: &str,
+) -> Result<Vec<NameServerEntry>, anyhow::Error> {
+    let mut entries = servers
         .iter()
         .map(|s| {
             NameServerEntry::parse(s)
-                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))
+                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}' in {list}: {e}"))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    resolve_fragment_tags(&mut entries, registry, list);
+    Ok(entries)
+}
+
+/// The `#token` a config wrote is mihomo's proxy tag. Before this grammar
+/// meow read that token as the SNI of a `tls://` / `https://` / `quic://`
+/// entry, and a great many configs in the wild say exactly
+/// `tls://8.8.8.8:853#dns.google` to mean "SNI `dns.google`".
+///
+/// So a tag that names a proxy stays a tag — that is mihomo's meaning and
+/// what a mihomo-dialect generator writes
+/// (`https://1.1.1.1/dns-query#proxy`). A tag that names no proxy, on an
+/// entry whose SNI was never set by name, is almost certainly one of those
+/// old SNIs: it is read that way, once, with a warning that spells the new
+/// form. Anything else (a tag that names no proxy *and* an entry that
+/// already has an explicit SNI) is left as the tag, so the unknown-proxy
+/// path reports it.
+fn resolve_fragment_tags(
+    entries: &mut [NameServerEntry],
+    registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
+    list: &str,
+) {
+    for entry in entries {
+        // mihomo acts on these per-entry parameters and meow has no
+        // equivalent: say so once, rather than loading a config that means
+        // something other than what it says.
+        if !entry.mihomo_only_params.is_empty() {
+            warn!(
+                "{list}: nameserver '{}' carries mihomo's parameter(s) {}; meow has no \
+                 equivalent and ignores them",
+                entry.url,
+                entry.mihomo_only_params.join(", ")
+            );
+        }
+        let Some(tag) = entry.proxy.clone() else {
+            continue;
+        };
+        // `system` means the host's own resolvers, reached over the host's
+        // own links; mihomo's `transform` ignores a tag there too. Saying so
+        // beats a tag that silently means nothing.
+        if matches!(entry.url, NameServerUrl::System) {
+            warn!(
+                "{list}: 'system' is reached over the host's own links, not through proxy \
+                 '{tag}'; ignoring the tag"
+            );
+            entry.proxy = None;
+            continue;
+        }
+        if !entry.proxy_from_fragment {
+            // `?proxy=NAME` / `proxy=NAME` state the intent outright; an
+            // unknown name there is the unknown-proxy error, never an SNI.
+            continue;
+        }
+        if registry.contains_key(tag.as_str()) {
+            continue;
+        }
+        let Some((host, sni)) = encrypted_sni(&entry.url) else {
+            continue;
+        };
+        if sni != host {
+            // The config set an SNI by name, so this token was never the SNI.
+            continue;
+        }
+        set_encrypted_sni(&mut entry.url, tag.clone());
+        entry.proxy = None;
+        warn!(
+            "{list}: '#{}' in a nameserver entry names no proxy, so it is read as the SNI \
+             meow meant before this grammar; mihomo reads that token as a proxy tag — write \
+             '#sni={tag}' for the SNI, or tag a proxy that exists",
+            tag
+        );
+    }
+}
+
+/// `(host, sni)` of an encrypted nameserver form. `sni == host` is the
+/// derived default: the config overrode nothing.
+fn encrypted_sni(url: &NameServerUrl) -> Option<(String, String)> {
+    match url {
+        NameServerUrl::Tls { addr, sni, .. }
+        | NameServerUrl::Https { addr, sni, .. }
+        | NameServerUrl::Quic { addr, sni, .. } => Some((addr.to_string(), sni.clone())),
+        _ => None,
+    }
+}
+
+fn set_encrypted_sni(url: &mut NameServerUrl, sni: String) {
+    match url {
+        NameServerUrl::Tls { sni: slot, .. }
+        | NameServerUrl::Https { sni: slot, .. }
+        | NameServerUrl::Quic { sni: slot, .. } => *slot = sni,
+        _ => {}
+    }
 }
 
 /// Pre-`NameServerEntry` shim kept for the existing tests below that build
@@ -642,7 +806,8 @@ fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, 
 /// [`parse_nameserver_entries`].
 #[cfg(test)]
 fn parse_nameserver_urls(servers: &[String]) -> Result<Vec<NameServerUrl>, anyhow::Error> {
-    parse_nameserver_entries(servers).map(|v| v.into_iter().map(|e| e.url).collect())
+    parse_nameserver_entries(servers, &HashMap::new(), "dns.nameserver")
+        .map(|v| v.into_iter().map(|e| e.url).collect())
 }
 
 /// `true` when the raw `dns.nameserver-policy` section contains at least
@@ -971,28 +1136,15 @@ async fn build_policy_resolvers(
     let mut resolvers = Vec::new();
     for url_str in &url_strs {
         match NameServerEntry::parse(url_str) {
-            Ok(entry) => {
-                // Migration aid identical to the main/fallback path in
-                // `Resolver::new_with_bootstrap_with_proxies`: `#X` on a
-                // tls:///https:// entry is SNI, so a migrated config that
-                // meant it as a proxy tag warns here instead of silently
-                // losing its routing intent.
-                if entry.proxy.is_none() {
-                    let sni = match &entry.url {
-                        NameServerUrl::Tls { sni, .. } | NameServerUrl::Https { sni, .. } => {
-                            sni.as_str()
-                        }
-                        _ => "",
-                    };
-                    if !sni.is_empty() && proxy_registry.contains_key(sni) {
-                        warn!(
-                            "nameserver-policy entry '{}': URL '{}' looks like it tags proxy \
-                             '{}' with '#': `#X` on encrypted entries is SNI — did you mean \
-                             `?proxy=X`?",
-                            key, url_str, sni
-                        );
-                    }
-                }
+            Ok(mut entry) => {
+                // mihomo's `#token` is the proxy tag; a token that names no
+                // proxy is read back as the SNI it meant in older meow-rs,
+                // with one warning naming the new spelling.
+                resolve_fragment_tags(
+                    std::slice::from_mut(&mut entry),
+                    proxy_registry,
+                    &format!("nameserver-policy entry '{key}'"),
+                );
                 // `#PROXY` fragment / `?proxy=` parameter: resolve the
                 // tag to a registry handle *before* deciding whether to
                 // skip local bootstrap — only a tag that resolved keeps
@@ -1058,10 +1210,19 @@ async fn build_policy_resolvers(
     }
 
     if resolvers.is_empty() {
+        // Name what the config actually wrote: "no valid nameservers" alone
+        // sends the reader hunting through the log, and the value that was
+        // dropped (`system` on a host with no system resolver, a hostname
+        // that could not be bootstrapped) is the thing they must fix.
+        let listed = if url_strs.is_empty() {
+            "the list is empty".to_string()
+        } else {
+            format!("every value it lists ({}) was skipped", url_strs.join(", "))
+        };
         return Err(anyhow::anyhow!(
-            "nameserver-policy entry '{key}' has no valid nameservers after skipping \
-            unsupported entries (Class A per ADR-0002 — DNS leakage risk for \
-            internal/corporate domains)"
+            "nameserver-policy entry '{key}' has no usable nameservers: {listed}; see the \
+            warnings above (Class A per ADR-0002 — DNS leakage risk for internal/corporate \
+            domains)"
         ));
     }
 
@@ -1531,8 +1692,8 @@ mod tests {
                 "https://1.1.1.1/dns-query?h3=prefer",
             ),
             (
-                "https://1.1.1.1/dns-query#cloudflare-dns.com",
-                "https://1.1.1.1/dns-query?h3=prefer#cloudflare-dns.com",
+                "https://1.1.1.1/dns-query#sni=cloudflare-dns.com",
+                "https://1.1.1.1/dns-query?h3=prefer#sni=cloudflare-dns.com",
             ),
             (
                 "https://1.1.1.1/dns-query?proxy=JP",
@@ -1555,7 +1716,10 @@ mod tests {
                 "https://1.1.1.1/dns-query?x=1?h3=prefer",
             ),
             // Everything that is not DoH is left alone.
-            ("tls://8.8.8.8#dns.google", "tls://8.8.8.8#dns.google"),
+            (
+                "tls://8.8.8.8#sni=dns.google",
+                "tls://8.8.8.8#sni=dns.google",
+            ),
             ("quic://dns.adguard.com", "quic://dns.adguard.com"),
             ("223.5.5.5", "223.5.5.5"),
         ] {
@@ -1569,8 +1733,12 @@ mod tests {
     /// has to survive the parse, not just the string.
     #[test]
     fn prefer_h3_rewrite_parses_as_prefer() {
-        let rewritten = prefer_h3_url("https://1.1.1.1/dns-query#cloudflare-dns.com", true);
+        let rewritten = prefer_h3_url("https://1.1.1.1/dns-query#sni=cloudflare-dns.com", true);
         let entry = meow_dns::NameServerEntry::parse(&rewritten).unwrap();
+        assert_eq!(
+            entry.proxy, None,
+            "the rewrite must not turn the fragment into a proxy tag"
+        );
         match entry.url {
             meow_dns::NameServerUrl::Https { h3, sni, .. } => {
                 assert_eq!(h3, meow_dns::H3Policy::Prefer);
@@ -2634,6 +2802,165 @@ mod tests {
         );
     }
 
+    /// A `system` value in a policy entry is a first-class nameserver. It is
+    /// what a mihomo-dialect config writes for local/corporate domains
+    /// (Satelite generates `geosite:cn: [system]`), and until `system` was a
+    /// nameserver form of its own it parsed as *a hostname called `system`*,
+    /// found no bootstrap source, got warn-skipped, and the entry then
+    /// hard-errored — the whole config refused to start.
+    #[tokio::test]
+    async fn parse_nameserver_policy_system_entry_builds() {
+        use crate::raw::RawNspValue;
+        let mut db = meow_rules::geosite::GeositeDB::empty();
+        db.insert("cn", "example.cn");
+        let db = Arc::new(db);
+
+        let map = nsp_map(&[
+            ("geosite:cn", RawNspValue::One("system".to_string())),
+            (
+                "+.corp.example",
+                RawNspValue::Many(vec!["system".to_string(), "system://".to_string()]),
+            ),
+        ]);
+        // `strict`: nothing about a `system` entry may be a soft warning.
+        let pol =
+            build_nameserver_policy(&map, Some(&db), &[], &HashMap::new(), &HashMap::new(), true)
+                .await
+                .expect("`system` must build, with or without a bootstrap source");
+        let clients = pol.clients();
+        assert_eq!(clients.len(), 3, "one client per listed value");
+        assert!(
+            clients.iter().all(|c| c.upstream_label() == "system"),
+            "every policy client is the system set, not a host named 'system'"
+        );
+        assert!(pol.lookup("example.cn").is_some(), "geosite:cn → system");
+        assert!(
+            pol.lookup("intranet.corp.example").is_some(),
+            "domain key → system"
+        );
+    }
+
+    /// The five other nameserver lists take `system` too — mihomo parses
+    /// every one of them with the same rule. None of them can need a
+    /// bootstrap, since the entry carries no hostname.
+    #[tokio::test]
+    async fn parse_dns_accepts_system_in_every_nameserver_list() {
+        let yaml = "\
+dns:
+  enable: true
+  listen: 127.0.0.1:18053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.0/16
+  default-nameserver: [system]
+  proxy-server-nameserver: [system]
+  direct-nameserver: [system]
+  nameserver: [system]
+  fallback: [system]
+  nameserver-policy:
+    '+.corp.example': [system]
+rules: ['MATCH,DIRECT']
+";
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let cap = WarnCapture::start();
+        let config = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("`system` is accepted wherever a nameserver may be written");
+        let warns = cap.take();
+        assert!(
+            !warns.contains("system"),
+            "no list should warn about a `system` entry, got: {warns}"
+        );
+        assert_eq!(
+            config.resolver.main_nameservers()[0].upstream_label(),
+            "system"
+        );
+    }
+
+    /// A mihomo-dialect generator that tags *every* nameserver it writes
+    /// cannot mean a proxy for `system`: the platform's resolvers are reached
+    /// over the host's own links, and mihomo's `transform` ignores the tag
+    /// there too. meow-rs loads the entry and says the tag is dropped, rather
+    /// than routing a "local domain" query through a proxy.
+    #[tokio::test]
+    async fn parse_dns_drops_a_proxy_tag_on_system_with_warn() {
+        let yaml = "\
+dns:
+  enable: true
+  nameserver: [system#Main]
+rules: ['MATCH,DIRECT']
+";
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        registry.insert(
+            "Main".into(),
+            Arc::new(PolicyStubProxy {
+                health: meow_common::ProxyHealth::new(),
+                addr: String::new(),
+            }),
+        );
+        let cap = WarnCapture::start();
+        let config = parse_dns(&raw, None, None, &registry, None, &HashMap::new(), None)
+            .await
+            .expect("`system#Main` loads; the tag is what it drops");
+        let warns = cap.take();
+        assert!(
+            warns.contains("ignoring the tag") && warns.contains("Main"),
+            "the dropped tag must be named, got: {warns}"
+        );
+        assert_eq!(
+            config.resolver.main_nameservers()[0].upstream_label(),
+            "system",
+            "the entry is still the system resolvers, unproxied"
+        );
+    }
+
+    /// The `system` avoid list a config produces: the listener only when it
+    /// owns the DNS port (a system read always names :53), and the fake-IP
+    /// range only in fake-IP mode — which is the only mode where the TUN
+    /// guard installs one of those addresses as the OS resolver.
+    #[test]
+    fn system_dns_avoid_list_follows_listen_port_and_fake_ip_mode() {
+        let on53: SocketAddr = "127.0.0.53:53".parse().unwrap();
+        let on18053: SocketAddr = "127.0.0.1:18053".parse().unwrap();
+        assert_eq!(
+            system_dns_avoid_for(Some(on53), DnsMode::Normal, None),
+            vec![Avoid::Ip("127.0.0.53".parse().unwrap())],
+            "a listener on the DNS port can answer its own query"
+        );
+        assert!(
+            system_dns_avoid_for(Some(on18053), DnsMode::Normal, None).is_empty(),
+            "a listener off the DNS port cannot be the system resolver"
+        );
+        assert_eq!(
+            system_dns_avoid_for(None, DnsMode::FakeIp, None),
+            vec![Avoid::Range(
+                DEFAULT_FAKE_IP_RANGE_V4.parse::<ipnet::IpNet>().unwrap()
+            )],
+            "fake-IP mode covers the TUN guard's reservations"
+        );
+        assert_eq!(
+            system_dns_avoid_for(Some(on53), DnsMode::FakeIp, Some("172.16.0.0/12")),
+            vec![
+                Avoid::Ip("127.0.0.53".parse().unwrap()),
+                Avoid::Range("172.16.0.0/12".parse::<ipnet::IpNet>().unwrap()),
+            ],
+            "the configured range, not the default"
+        );
+        assert_eq!(
+            system_dns_avoid_for(None, DnsMode::Mapping, Some("not-a-cidr")),
+            Vec::new(),
+            "outside fake-IP mode a malformed range is nobody's business here"
+        );
+    }
+
     // geosite: prefix without a loaded DB → warn-once and skip.
     #[tokio::test]
     async fn parse_nameserver_policy_geosite_prefix_without_db_skips() {
@@ -3639,17 +3966,24 @@ mod tests {
         );
     }
 
+    /// A `#token` that names no proxy keeps the meaning meow gave it before
+    /// mihomo's fragment grammar — the entry's SNI — so the policy entry is
+    /// still not proxied. `policy_resolver_hash_tag_is_the_proxy_tag` covers
+    /// the other half: a token that *does* name a proxy is the tag.
     #[tokio::test]
-    async fn policy_resolver_tls_fragment_stays_sni() {
-        // For tls:// the fragment is SNI, not a proxy name — must keep
-        // parsing as before and never consult the registry.
+    async fn policy_resolver_unknown_hash_fragment_falls_back_to_sni() {
         let registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
         let value = crate::raw::RawNspValue::One("tls://8.8.4.4#dns.google".to_string());
         let resolvers = build_policy_resolvers("example.com", &value, &[], &registry, false)
             .await
-            .expect("tls entry with SNI fragment builds");
+            .expect("an unknown '#' token falls back to SNI");
         assert_eq!(resolvers.len(), 1);
         assert!(!resolvers[0].is_proxied());
+        assert_eq!(
+            resolvers[0].upstream_label(),
+            "tls://8.8.4.4#sni=dns.google",
+            "the token became the SNI"
+        );
     }
 
     // ─── `?proxy=` on encrypted policy entries (issue #67 phase 2) ─────
@@ -3840,7 +4174,7 @@ mod tests {
     /// thread-local scope, so the future must be *driven* inside it —
     /// `block_on` from a sync test, not `.await` on a tokio test.
     #[test]
-    fn policy_resolver_sni_matching_proxy_name_warns() {
+    fn policy_resolver_hash_tag_is_the_proxy_tag() {
         crate::test_support::install_global_discard_subscriber();
         #[derive(Clone)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -3879,7 +4213,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("current_thread runtime");
-        tracing::subscriber::with_default(subscriber, || {
+        let clients = tracing::subscriber::with_default(subscriber, || {
             rt.block_on(build_policy_resolvers(
                 "geosite:gfw",
                 &value,
@@ -3887,26 +4221,33 @@ mod tests {
                 &registry,
                 false,
             ))
-            .expect("SNI-fragment entry builds (fragment is SNI, not a proxy tag)");
+            .expect("`#Proxy` on an encrypted entry is mihomo's proxy tag")
         });
 
+        // The tag names a configured proxy, so it is the tag: no migration
+        // warning at all. That is the shape a mihomo-dialect generator writes
+        // (`https://1.1.1.1/dns-query#proxy`), and reading it as an SNI is
+        // what made those configs fail their TLS handshake.
         let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
         assert!(
-            captured.contains("did you mean `?proxy=X`"),
-            "SNI matching a proxy name must warn; got: {captured}"
+            captured.is_empty(),
+            "a tag that names a proxy must not warn; got: {captured}"
+        );
+        assert_eq!(clients.len(), 1);
+        assert_eq!(
+            clients[0].upstream_label(),
+            "tls://8.8.4.4 via Proxy",
+            "the tag routed the queries, and the DoT server name stayed the URL host"
         );
     }
 
-    /// The same migration aid on the main path: `nameserver`,
-    /// `fallback`, and `proxy-server-nameserver` all flow through
-    /// `Resolver::new_with_bootstrap_with_proxies` (`parse_dns` call
-    /// sites), whose `#X`-is-SNI check warns when `X` names a configured
-    /// proxy. Drive a full `parse_dns` so both call sites are covered,
-    /// and assert the warn fires once per offending entry — three in
-    /// total. Same scoped-capture pattern as
-    /// `policy_resolver_sni_matching_proxy_name_warns`.
+    /// The compatibility rule on the main path: a `#token` that names no
+    /// proxy keeps the meaning meow gave it before this grammar — the SNI of
+    /// an encrypted entry — with one warning per entry naming the new
+    /// spelling. Drive a full `parse_dns` so `nameserver`, `fallback` and
+    /// `proxy-server-nameserver` are all covered.
     #[test]
-    fn main_path_sni_matching_proxy_name_warns() {
+    fn main_path_unknown_hash_tag_becomes_sni_with_warn() {
         crate::test_support::install_global_discard_subscriber();
         #[derive(Clone)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -3932,26 +4273,18 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .finish();
 
-        let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
-        registry.insert(
-            "Proxy".into(),
-            Arc::new(PolicyStubProxy {
-                health: meow_common::ProxyHealth::new(),
-                addr: String::new(),
-            }),
-        );
-        // One `#Proxy`-SNI encrypted entry per field — every one must
-        // warn exactly once (`fallback-filter.geoip: false` only keeps
-        // an unrelated missing-MMDB warn out of the capture).
+        let registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        // One `#dns.google` encrypted entry per field. `fallback-filter.geoip:
+        // false` keeps an unrelated missing-MMDB warn out of the capture.
         let raw: RawConfig = serde_saphyr::from_str(
-            "dns:\n  enable: true\n  nameserver:\n    - tls://8.8.4.4#Proxy\n  fallback:\n    - https://8.8.4.4/dns-query#Proxy\n  fallback-filter:\n    geoip: false\n  proxy-server-nameserver:\n    - tls://1.1.1.1#Proxy\n",
+            "dns:\n  enable: true\n  nameserver:\n    - tls://8.8.4.4#dns.google\n  fallback:\n    - https://8.8.4.4/dns-query#dns.google\n  fallback-filter:\n    geoip: false\n  proxy-server-nameserver:\n    - tls://1.1.1.1#dns.google\n",
         )
         .unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("current_thread runtime");
-        tracing::subscriber::with_default(subscriber, || {
+        let config = tracing::subscriber::with_default(subscriber, || {
             rt.block_on(parse_dns(
                 &raw,
                 None,
@@ -3961,14 +4294,19 @@ mod tests {
                 &HashMap::new(),
                 None,
             ))
-            .expect("`#X` SNI entries still build — the warn is advisory");
+            .expect("an unknown '#' tag still builds, as the SNI it used to mean")
         });
 
         let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
         assert_eq!(
-            captured.matches("did you mean `?proxy=X`").count(),
+            captured.matches("#sni=dns.google").count(),
             3,
             "nameserver + fallback + proxy-server-nameserver must each warn once; got: {captured}"
+        );
+        assert_eq!(
+            config.resolver.main_nameservers()[0].upstream_label(),
+            "tls://8.8.4.4#sni=dns.google",
+            "the token became the SNI, as it did before this grammar"
         );
     }
 
@@ -3977,7 +4315,12 @@ mod tests {
     /// there is still circular and must warn.
     #[test]
     fn query_proxy_tag_on_hostname_node_is_circular() {
-        let entries = parse_nameserver_entries(&["tls://223.5.5.5?proxy=JP".to_string()]).unwrap();
+        let entries = parse_nameserver_entries(
+            &["tls://223.5.5.5?proxy=JP".to_string()],
+            &HashMap::new(),
+            "dns.proxy-server-nameserver",
+        )
+        .unwrap();
         let registry = stub_registry(&[("JP", "node.example:443")]);
         assert_eq!(circular_proxy_tags(&entries, &registry).len(), 1);
     }
@@ -4011,7 +4354,12 @@ mod tests {
 
     #[test]
     fn proxy_tag_on_hostname_node_is_circular() {
-        let entries = parse_nameserver_entries(&["223.5.5.5#JP".to_string()]).unwrap();
+        let entries = parse_nameserver_entries(
+            &["223.5.5.5#JP".to_string()],
+            &HashMap::new(),
+            "dns.proxy-server-nameserver",
+        )
+        .unwrap();
         let registry = stub_registry(&[("JP", "node.example:443")]);
         assert_eq!(
             circular_proxy_tags(&entries, &registry),
@@ -4023,23 +4371,36 @@ mod tests {
     fn proxy_tag_on_ip_literal_node_is_fine() {
         // The hook short-circuits IP literals, so this tag never re-enters
         // the resolver — it works exactly as written and must not warn.
-        let entries = parse_nameserver_entries(&["223.5.5.5#JP".to_string()]).unwrap();
+        let entries = parse_nameserver_entries(
+            &["223.5.5.5#JP".to_string()],
+            &HashMap::new(),
+            "dns.proxy-server-nameserver",
+        )
+        .unwrap();
         let registry = stub_registry(&[("JP", "1.2.3.4:443")]);
         assert!(circular_proxy_tags(&entries, &registry).is_empty());
     }
 
     #[test]
     fn proxy_tag_on_group_is_circular() {
-        let entries = parse_nameserver_entries(&["223.5.5.5#Auto".to_string()]).unwrap();
+        let entries = parse_nameserver_entries(
+            &["223.5.5.5#Auto".to_string()],
+            &HashMap::new(),
+            "dns.proxy-server-nameserver",
+        )
+        .unwrap();
         let registry = stub_registry(&[("Auto", "")]);
         assert_eq!(circular_proxy_tags(&entries, &registry).len(), 1);
     }
 
     #[test]
     fn untagged_and_unknown_proxy_entries_are_skipped() {
-        let entries =
-            parse_nameserver_entries(&["223.5.5.5".to_string(), "8.8.8.8#NoSuchProxy".to_string()])
-                .unwrap();
+        let entries = parse_nameserver_entries(
+            &["223.5.5.5".to_string(), "8.8.8.8#NoSuchProxy".to_string()],
+            &HashMap::new(),
+            "dns.nameserver",
+        )
+        .unwrap();
         // Unknown names are the bootstrap builder's error to raise, not ours.
         let registry = stub_registry(&[("JP", "node.example:443")]);
         assert!(circular_proxy_tags(&entries, &registry).is_empty());

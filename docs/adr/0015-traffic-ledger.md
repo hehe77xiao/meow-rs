@@ -118,8 +118,12 @@ the flow settles nothing: its counters keep its bytes and its request,
 and settle as the app is known. The lookup holds a handle to the
 counters, so a flow that closes first still files everything under its
 app. A burst of flows costs one core at most; past 1024 queued lookups,
-a flow is filed under no app. The lookup runs only while the ledger
-records with apps on, on platforms with a socket lookup (Linux, macOS,
+a flow is filed under no app. The lookup runs whenever something still
+wants an answer — the ledger with apps on, or, since the app is also
+published into the flow's `/connections` entry, a tracked connection with
+the ledger off — and `find-process-mode` switches it for both consumers at
+once: `off` names no app anywhere, `always` drops the source-address gate
+below. It runs on platforms with a socket lookup (Linux, macOS,
 Windows), for flows from a loopback address, and for flows through the
 TUN device or a transparent listener (redir, tproxy) whose source
 address is one of this host's: the host's own traffic, not a LAN

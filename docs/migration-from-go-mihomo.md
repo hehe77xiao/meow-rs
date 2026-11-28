@@ -108,10 +108,12 @@ These fields parse without error but behave differently from Go mihomo:
 | `skip-auth-prefixes` | Defaults to `[]` | Always includes `127.0.0.1/32` + `::1/128` | A |
 | `skip-auth-prefixes` with invalid CIDR | Silently dropped | Hard parse error | A |
 | `dns.nameserver: quic://...` | Supported | Supported (same scheme, same 853 default) when built with `dns-quic`; otherwise a hard error naming the feature | — |
-| `dns.nameserver: https://…#h3=true` (params in the fragment) | Supported | Hard error with the fix spelled out — `#` is SNI in meow-rs, so parameters belong in `?h3=true` | A |
+| `dns.nameserver: https://…#h3=true` (params in the fragment) | Supported | Same — the `#` fragment is mihomo's `&`-separated parameter list, so `#h3=true` selects HTTP/3 only. meow-rs also accepts the same key in its own `?h3=` section. mihomo's other per-entry parameters (`ecs=`, `ecs-override=`, `disable-ipv4=`, `disable-ipv6=`, `disable-qtype-<n>=`) parse and are reported once as ignored; any other key is a hard error. | — |
 | `dns.prefer-h3` on a build without `dns-quic` | n/a | Hard load error, never a silent downgrade to HTTP/1.1 | A |
 | `dns.nameserver: sdns://...` | Warn-drop (silent) | Hard error | A |
-| `dns.nameserver: tls://…#NAME` / `https://…#NAME` | `#` is SNI | Same — `#` is SNI. When `NAME` matches a configured proxy, a warning points out the routing intent was probably `?proxy=NAME` (lowercase `proxy` only), the spelling that tunnels the exchange through that adapter (`tls://8.8.8.8#dns.google?proxy=JP` for SNI + proxy together). | — |
+| `dns.nameserver: tls://…#NAME` / `https://…#NAME` | `#NAME` is the proxy tag | Same — `#NAME` tags the named proxy on every form. SNI has its own spelling now, `#sni=host` (mihomo has none: it always names the URL host). A bare token that names **no** configured proxy is still read as the SNI meow-rs ≤0.29 meant by it, once, with a warning naming `#sni=`. Writing the tag in both the fragment and `?proxy=` is a parse error, not a merge. | — |
+| `dns.nameserver: system` | Supported: re-reads the OS resolvers every 5 min (`dns/system.go`, `dns/system_common.go`), plain UDP:53, never through a proxy; servers that vanished stay disabled for 12 sweeps, and the pair `114.114.114.114`/`8.8.8.8` answers when the platform read yields nothing | Supported, in every nameserver list (`nameserver`, `fallback`, `default-nameserver`, `proxy-server-nameserver`, `direct-nameserver`, `nameserver-policy`). Same 5-minute re-read, same disable-then-drop rule, same "never via a proxy". Two differences: meow-rs reads the *platform's* answer (macOS SystemConfiguration, not just `/etc/resolv.conf` — which macOS usually has no, so mihomo's `system` on a Mac is usually its hard-coded 114/8.8.8.8) and refuses to invent one: no system resolver means no upstream and a log line, because the queries routed to `system` are the ones a config expects answered locally (ADR-0002 Class A). Windows has no reader yet. | B |
+| `system` while TUN + `dns-hijack` is up | The OS's DNS is mihomo's own hijack address, so the blacklist empties the set and the hard-coded `114.114.114.114`/`8.8.8.8` answers instead — "local" quietly means "public, direct" | The DNS guard hands `system` the resolvers it saved on its way in, i.e. the machine's real system DNS as it was before the tunnel took over; clearing the guard restores the live platform read. No public-resolver substitution, and no query that answers itself. | B |
 | `dns.nameserver: udp/tcp entry with ?…` | Accepted — `url.Parse` keeps the query and it is silently ignored (semantic drift, not a rejection) | Hard error (`InvalidParams`) — `?` sections exist only on `tls://`/`https://`; plain entries keep `#PROXY`. | A |
 | `dns.default-nameserver: tls://...` | Allowed (bootstrap loop risk) | Hard error | A |
 | `dns.default-nameserver` absent with encrypted hostname upstream | Fails at first query | Hard error at load | A |
@@ -712,6 +714,22 @@ Most common format from public providers. Typical issues:
    `meow_common::process_lookup::enable_inbound_process_info()` before the
    first config load; an Android VPN can then match package names
    (`PROCESS-NAME,com.example.app,…`) and app uids (`UID,10123,…`).
+   The same lookup names the owner in `GET /connections` as
+   `metadata.process` (executable basename), `metadata.processPath` and
+   `metadata.uid`, and it runs off the flow's path: a flow's first snapshots
+   may name no app, and a flow whose source is another host (a LAN client
+   behind a gateway listener) costs no scan. `processPath` is the bare
+   executable path — never the ` (username)` decoration sing-box puts in
+   `processPath`, which splits one binary into several rows for any consumer
+   grouping by path.
+  - **`find-process-mode`** — implemented (`off` / `strict` / `always`,
+    default `strict`), in the config and mutable over `GET/PATCH /configs`.
+    It switches that eager lookup: `off` leaves `/connections` without app
+    names and files the traffic ledger's rows under no app; `always` scans
+    every flow's source socket, upstream's parity behaviour for a gateway
+    host. Divergence worth knowing: upstream's `off` also blanks the name
+    PROCESS-* *rules* compare, while here the rules stay lazy-live in every
+    mode and only the eager publish switches off.
 4. **Firewall-management polarity is reversed.** In Go mihomo the top-level
    `iptables:` block defaults **off** (the deployer owns redirect rules
    unless they opt in); in meow-rs the equivalent `firewall:` key lives on a

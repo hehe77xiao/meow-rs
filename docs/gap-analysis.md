@@ -176,7 +176,7 @@ Upstream `dns/` directory covers client/server/policy/middleware with numerous t
 | DNS over HTTPS (DoH) client | Yes      | Yes  | OK — `https://host/path` entries |
 | DNS over TLS (DoT) client   | Yes      | Yes  | OK — `tls://host` entries |
 | DNS over QUIC (DoQ) client  | Yes      | No   | **Gap** |
-| DNS exchange via proxy      | Yes      | Yes  | OK — `#PROXY` on plain entries; `?proxy=NAME` on `tls://`/`https://` (issue #67, ADR-0012) |
+| DNS exchange via proxy      | Yes      | Yes  | OK — a bare `#NAME` tags the proxy on every form (mihomo's grammar); `proxy=NAME` in the fragment or `?proxy=NAME` in meow-rs's parameter section spell it by name (issue #67, ADR-0012) |
 | DoH server (serve DoH)      | Yes      | No   | **Gap** |
 | DHCP-based auto DNS         | Yes      | No   | **Gap** |
 | System DNS integration      | Yes      | No   | **Gap** — posix/windows |
@@ -277,7 +277,6 @@ Upstream config keys documented at https://wiki.metacubex.one/. Checking `crates
 | `global-client-fingerprint` | Reality/uTLS fingerprint |
 | `global-ua` | User-Agent override for subscription fetch |
 | `keep-alive-interval` | TCP keepalive (upstream's knob tunes *inbound listeners AND outbound dials*; meow-rs parses it only to warn — the inbound-socket equivalent is `tcp-keepalive*` + `tcp-idle-timeout`, see `config.example.yaml`; the outbound-dialer tuning is the residual gap) |
-| `find-process-mode` | `off` / `strict` / `always` |
 | `tcp-concurrent` | Happy Eyeballs fast-open |
 | `external-ui-url` auto-download | `external-ui` / `external-ui-name` serve a static dir; the zip auto-download is not implemented (avoids an unzip dependency vs. ADR-0007 size caps) |
 | `listeners` | Upstream's generic named-listener list (replaces per-port shortcuts) |
@@ -285,6 +284,15 @@ Upstream config keys documented at https://wiki.metacubex.one/. Checking `crates
 | `proxy-providers` | External proxy lists (http/file) |
 | `tun` | **Excluded** |
 | `dns.store-fake-ip` | Recognised at `dns:` block (JSON persistence). Top-level `profile.store-fake-ip` still missing. |
+
+`find-process-mode` is **implemented** (removed from the missing list):
+`off` / `strict` (the default) / `always`, parsed and validated at config load
+and mutable over `GET/PATCH /configs`. It decides how eagerly the engine looks
+up which process opened a flow — the answer is published into `GET
+/connections`'s `metadata.process` / `processPath` / `uid` and into the traffic
+ledger's per-app rows. One divergence from upstream: mihomo's `off` also blanks
+the name PROCESS-NAME / PROCESS-PATH / UID rules compare, while meow keeps those
+rules lazy-live and turns off only the eager lookup.
 
 `geox-url` is **implemented** (removed from the missing list): a top-level
 flat alias for `geodata.url.*` with per-key precedence
@@ -295,9 +303,32 @@ which meow-rs has no consumer for (the GeoIP MMDB URL lives under
 
 ### DNS section sub-keys
 
-Supported: `enable`, `listen`, `enhanced-mode` (incl. `fake-ip`), `nameserver`, `fallback`, `fake-ip-range`, `fake-ip-filter`, `fake-ip-filter-mode`, `store-fake-ip`, `default-nameserver`, `nameserver-policy`, `fallback-filter.{geoip,geoip-code,ipcidr,domain}`, `use-hosts`, `use-system-hosts`.
+Supported: `enable`, `listen`, `enhanced-mode` (incl. `fake-ip`), `nameserver`, `fallback`, `fake-ip-range`, `fake-ip-filter`, `fake-ip-filter-mode`, `store-fake-ip`, `default-nameserver`, `nameserver-policy`, `fallback-filter.{geoip,geoip-code,ipcidr,domain}`, `use-hosts`, `use-system-hosts`, `prefer-h3`.
 
-Missing: `respect-rules`, `prefer-h3`, `cache-algorithm`.
+Missing: `respect-rules`, `cache-algorithm`.
+
+Nameserver values follow mihomo's grammar on both axes. Schemes: `udp://`,
+`tcp://`, `tls://`, `https://`, `quic://`, `rcode://`, bare `host[:port]`,
+and `system` — the operating system's own resolvers, re-read every five
+minutes with mihomo's disable-then-absent-server rule
+(`crates/meow-dns/src/system_dns.rs`). The `#` fragment is mihomo's
+`&`-separated tag-and-parameter list, so `#Main` tags a proxy and `h3=`
+is a parameter; SNI, which mihomo spells nowhere, is `#sni=host`. See
+[ADR-0012](adr/0012-dns-via-proxy.md) for the rules and the one-time
+compatibility fallback for configs that wrote `#<hostname>` as SNI.
+Divergence: mihomo reads `system` from `/etc/resolv.conf` on every Unix
+(a file macOS usually has no, where it then answers from hard-coded
+`114.114.114.114`/`8.8.8.8`); meow-rs reads the platform's real
+configuration (SystemConfiguration on macOS) and, when it names nothing
+usable, says so instead of inventing a public resolver — the queries a
+config routes to `system` are the ones it expects answered locally
+(ADR-0002 Class A). While the TUN DNS guard holds the system configuration —
+`dns-hijack` points the operating system at one of meow's own addresses — the
+guard hands `system` the resolvers it saved on its way in, so "the system's
+DNS" keeps meaning the machine's real upstream rather than a public-resolver
+guess (mihomo falls back to its hard-coded `114.114.114.114`/`8.8.8.8` in that
+situation). Restoring the guard's backup returns `system` to the live platform
+read. Windows has no platform reader yet.
 
 ### Proxy group sub-keys
 

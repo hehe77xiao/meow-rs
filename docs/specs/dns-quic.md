@@ -104,7 +104,7 @@ and absent from `minimal` for the ADR-0007 size caps). Without it:
 | `?h3=true` | HTTP/3 only | Same | — |
 | `prefer-h3` | Allowed alongside h1/h2 | Prefer, with a 10-minute park after a failed handshake | B |
 | `?h3=prefer` / `?h3=false` | Not a key | Per-entry opt-in / opt-out of `prefer-h3` | — |
-| `#h3=true` (mihomo writes params in the fragment) | Parameter | Hard error: `#` is SNI in meow-rs; the fix is `?h3=true` | A |
+| `#h3=true` (mihomo writes params in the fragment) | Parameter | Same — the fragment is mihomo's parameter list, so `#h3=true` means HTTP/3 only. `?h3=true` (meow-rs's own position for the same key) is accepted too. | — |
 | `?proxy=` on a QUIC entry whose server is a hostname | Works (the adapter resolves it) | Hard load error: quiche must know the peer before the handshake, and a proxied hostname hides it — a hung query otherwise | A |
 
 ## Testing

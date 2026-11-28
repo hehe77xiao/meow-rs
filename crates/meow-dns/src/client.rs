@@ -8,6 +8,7 @@
 use crate::cache::QueryFamilies;
 #[cfg(feature = "quic-dns")]
 use crate::quic::{QuicMode, QuicUpstream};
+use futures::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -619,6 +620,10 @@ enum Transport {
     RCode {
         code: ResponseCode,
     },
+    /// mihomo's `system` nameserver: not one address but whatever the
+    /// operating system is configured with, re-read as the host roams. See
+    /// [`crate::system_dns`].
+    System,
 }
 
 impl Transport {
@@ -634,6 +639,9 @@ impl Transport {
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
             Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
+            // Chosen per query from the platform's current list; the caller
+            // of `dial_addr` wants one address, which a system set is not.
+            Self::System => unreachable!("system transport has no single dial address"),
         }
     }
 }
@@ -711,6 +719,32 @@ impl DnsClient {
         }
     }
 
+    /// The resolvers the operating system itself is configured with — a
+    /// `system` nameserver. UDP:53 only, never through a proxy, and the
+    /// address set is re-read as the host changes networks.
+    pub fn system() -> Self {
+        Self {
+            transport: Transport::System,
+            timeout: DEFAULT_QUERY_TIMEOUT,
+            proxy: None,
+            proxy_target: None,
+            #[cfg(feature = "encrypted")]
+            tls_extra_roots: Vec::new(),
+            label: None,
+            tcp_pool: Pool::new(TCP_POOL_CAPACITY, TCP_POOL_IDLE_TIMEOUT),
+            #[cfg(feature = "encrypted")]
+            tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
+            #[cfg(feature = "encrypted")]
+            tls_pool_disabled: false,
+            #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
+            probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "quic-dns")]
+            quic: None,
+            #[cfg(feature = "quic-dns")]
+            doh_h1: None,
+        }
+    }
+
     /// DNS over TLS (RFC 7858).
     #[cfg(feature = "encrypted")]
     pub fn dot(addr: SocketAddr, sni: &str) -> Self {
@@ -768,7 +802,7 @@ impl DnsClient {
         }
     }
 
-    /// DNS over QUIC (RFC 9250) — `quic://host[:port][#sni]`.
+    /// DNS over QUIC (RFC 9250) — `quic://host[:port][#sni=host]`.
     ///
     /// One bidi stream per query, length-prefixed per RFC 9250 §4.2, with the
     /// DNS transaction ID zeroed on the wire (the peer MUST answer with ID 0;
@@ -1052,6 +1086,9 @@ impl DnsClient {
                     None => socket_label(*addr, 53),
                 },
                 Transport::RCode { code } => format!("rcode:{code:?}"),
+                // The set has no stable identity to print, so the config's
+                // own spelling is the label.
+                Transport::System => "system".to_string(),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
                     if sni.is_empty() {
@@ -1688,11 +1725,16 @@ impl DnsClient {
                 Transport::Doq { .. } => return self.quic_exchange(wire, expected).await,
                 #[cfg(feature = "quic-dns")]
                 Transport::Doh3 { .. } => return self.doh3_exchange(wire, expected).await,
+                // A proxy tag on `system` is ignored rather than honoured —
+                // the point of the entry is the host's own links, and
+                // upstream ignores the tag here too.
+                Transport::System => return self.system_exchange(wire, expected).await,
             }
         }
         match &self.transport {
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
+            Transport::System => self.system_exchange(wire, expected).await,
             Transport::RCode { .. } => Err(ClientError::Protocol(
                 "rcode transport should not perform network exchange",
             )),
@@ -1705,6 +1747,51 @@ impl DnsClient {
             #[cfg(feature = "quic-dns")]
             Transport::Doh3 { .. } => self.doh3_exchange(wire, expected).await,
         }
+    }
+
+    /// One exchange against whichever resolvers the operating system is
+    /// configured with right now — the `system` nameserver. All of them are
+    /// queried at once and the first valid answer wins, which is what mihomo's
+    /// system client does (`batchExchange`) and what meow's own nameserver
+    /// pools do (`resolver::query_pool_set`): the platform's list is
+    /// redundancy, not a preference order to walk. The caller's timeout bounds
+    /// the whole attempt, as it does for a plain UDP upstream.
+    async fn system_exchange(
+        &self,
+        wire: &[u8],
+        expected: &ExpectedResponse,
+    ) -> Result<Message, ClientError> {
+        let servers = crate::system_dns::upstreams();
+        if servers.is_empty() {
+            // Deliberately not a silent fallback to public resolvers: the
+            // queries that reach a `system` entry are the ones a config
+            // expects answered locally (ADR-0002 Class A).
+            return Err(ClientError::Protocol(
+                "system nameserver: the operating system configures no usable resolver",
+            ));
+        }
+        let mut pending = FuturesUnordered::new();
+        for addr in servers {
+            pending.push(async move { (addr, udp_exchange(addr, wire, expected).await) });
+        }
+        let mut last: Option<ClientError> = None;
+        while let Some((addr, result)) = pending.next().await {
+            match result {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    tracing::debug!(
+                        upstream = %self.upstream_label(),
+                        server = %addr,
+                        error = %err,
+                        "system nameserver did not answer"
+                    );
+                    last = prefer_errno(last, Some(err));
+                }
+            }
+        }
+        Err(last.unwrap_or(ClientError::Protocol(
+            "system nameserver: no resolver answered",
+        )))
     }
 
     /// One DoQ exchange through the per-upstream connection driver.

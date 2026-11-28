@@ -23,7 +23,7 @@ use meow_common::conn_notes::ConnNotes;
 pub use meow_common::traffic::ProxyTraffic;
 use meow_common::traffic::ProxyTrafficSource;
 use meow_common::traffic_ledger::{self, Route};
-use meow_common::{Metadata, Proxy};
+use meow_common::{FindProcessMode, Metadata, Network, ProcessInfo, Proxy};
 use parking_lot::Mutex;
 use serde::Serialize;
 use smallvec::SmallVec;
@@ -113,13 +113,10 @@ struct LedgerTag {
 
 impl LedgerTag {
     /// The tag of a flow to `metadata`'s destination through `route`, or
-    /// `None` while the ledger is off or the flow has no leaf; with the
-    /// socket whose owner names its app when that takes a lookup.
-    fn new(
-        metadata: &Metadata,
-        udp: bool,
-        route: impl FnOnce() -> Option<Route>,
-    ) -> Option<(Self, Option<SocketAddr>)> {
+    /// `None` while the ledger is off or the flow has no leaf. Its `app` is
+    /// left unset when only a socket lookup can name it — [`ConnCounters::filed`]
+    /// decides whether one is coming.
+    fn new(metadata: &Metadata, udp: bool, route: impl FnOnce() -> Option<Route>) -> Option<Self> {
         if !traffic_ledger::enabled() {
             return None;
         }
@@ -133,7 +130,6 @@ impl LedgerTag {
             SmolStr::default()
         };
         let app = OnceLock::new();
-        let mut lookup = None;
         if !traffic_ledger::apps() {
             let _ = app.set(SmolStr::default());
         } else if !metadata.process.is_empty() || !metadata.process_path.is_empty() {
@@ -141,13 +137,8 @@ impl LedgerTag {
                 &metadata.process,
                 &metadata.process_path,
             ));
-        } else {
-            lookup = app_lookup::local_socket(metadata);
-            if lookup.is_none() {
-                let _ = app.set(SmolStr::default());
-            }
         }
-        let tag = Self {
+        Some(Self {
             host,
             route: route()?,
             app,
@@ -156,8 +147,7 @@ impl LedgerTag {
             epoch: AtomicU32::new(traffic_ledger::epoch()),
             settled_upload: AtomicI::new(0),
             settled_download: AtomicI::new(0),
-        };
-        Some((tag, lookup))
+        })
     }
 }
 
@@ -173,20 +163,58 @@ fn unsettled(count: &AtomicI, settled: &AtomicI) -> (u64, bool) {
     )
 }
 
+/// A flow's owner that still has to be found: the socket [`app_lookup`]
+/// will scan, and the `find-process-mode` decided with it.
+/// [`ConnCounters::filed`] hands it back instead of queueing it itself, so
+/// the caller can submit once the flow is registered where the answer has
+/// to land — an in-flight scan that beat the registration would otherwise
+/// find no entry to publish into.
+pub(crate) struct PendingApp {
+    network: Network,
+    local: SocketAddr,
+    mode: FindProcessMode,
+}
+
+impl PendingApp {
+    /// Queue the scan for the flow `counters` count, publishing the answer
+    /// into `target`'s `/connections` entry as well when it has one.
+    pub(crate) fn submit(self, counters: &Arc<ConnCounters>, target: Option<AppTarget>) {
+        app_lookup::submit(self.network, self.local, counters, target, self.mode);
+    }
+}
+
+/// Where the lookup thread publishes the app it found: the entry of a
+/// tracked connection. A headless connection and a UDP flow have none, so
+/// their lookups carry no target and only the ledger hears the answer.
+pub(crate) struct AppTarget {
+    pub(crate) id: Uuid,
+    pub(crate) stats: Arc<Statistics>,
+}
+
 impl ConnCounters {
     /// The counters of a flow to `metadata`'s destination, filed in the
     /// traffic ledger through `route` while it records (see
-    /// [`LedgerTag::new`]). A connection is a request there as it opens
-    /// and its app is known, a UDP flow once it sends.
+    /// [`LedgerTag::new`]), with the owner still to look up when one is
+    /// wanted. `api` says the flow has a `/connections` entry the answer
+    /// can be published into — a headless connection and a UDP flow have
+    /// none, and the ledger is then their only consumer.
+    ///
+    /// The demand is decided here, not by the ledger's tag: a config with
+    /// the ledger off still names the app in `/connections`, and a flow
+    /// with no leaf policy — one the ledger therefore does not file — still
+    /// gets its owner found.
+    ///
+    /// A connection is a request in the ledger as it opens and its app is
+    /// known, a UDP flow once it sends.
     fn filed(
         notes: Option<ConnNotes>,
         proxy: Option<Arc<ProxyTraffic>>,
         metadata: &Metadata,
         udp: bool,
+        api: bool,
         route: impl FnOnce() -> Option<Route>,
-    ) -> Arc<Self> {
-        let (ledger, lookup) = LedgerTag::new(metadata, udp, route)
-            .map_or((None, None), |(tag, lookup)| (Some(tag), lookup));
+    ) -> (Arc<Self>, Option<PendingApp>) {
+        let ledger = LedgerTag::new(metadata, udp, route);
         let counters = Arc::new(Self {
             upload: AtomicI::new(0),
             download: AtomicI::new(0),
@@ -198,10 +226,30 @@ impl ConnCounters {
         });
         // A connection whose app is known is a request now.
         counters.settle_ledger();
-        if let Some(local) = lookup {
-            app_lookup::submit(metadata.network, local, &counters);
+        let mode = meow_common::find_process_mode();
+        let ledger_waits = counters
+            .ledger
+            .as_ref()
+            .is_some_and(|tag| tag.app.get().is_none());
+        // `off`: no eager lookup at all. PROCESS-* rules still look the
+        // owner up for matching (`rule_ir` never asks this switch), and an
+        // inbound that names the flow itself keeps what it carries.
+        let pending = (mode != FindProcessMode::Off
+            && app_lookup::wanted(metadata, ledger_waits, api))
+        .then(|| app_lookup::local_socket(metadata, mode))
+        .flatten()
+        .map(|local| PendingApp {
+            network: metadata.network,
+            local,
+            mode,
+        });
+        if pending.is_none() {
+            // Nothing will look this flow's app up, so the ledger's tag,
+            // if it was waiting, is settled with no app: its traffic and
+            // its request still count.
+            counters.resolve_app(SmolStr::default());
         }
-        counters
+        (counters, pending)
     }
 
     /// The app [`app_lookup`] found for this flow, empty for none. The
@@ -530,9 +578,14 @@ impl Statistics {
         metadata: &Metadata,
     ) -> Arc<ConnCounters> {
         let proxy = self.proxy_counters(leaf);
-        let counters = ConnCounters::filed(None, proxy, metadata, true, || {
+        let (counters, pending) = ConnCounters::filed(None, proxy, metadata, true, false, || {
             Some(self.route(self.proxy_name(leaf), via()))
         });
+        if let Some(pending) = pending {
+            // `/connections` tracks no UDP sessions, so the ledger is this
+            // flow's only consumer.
+            pending.submit(&counters, None);
+        }
         if counters.ledger.is_some() {
             self.udp_flows
                 .insert(Arc::as_ptr(&counters).addr(), Arc::clone(&counters));
@@ -603,7 +656,7 @@ impl Statistics {
     }
 
     pub fn track_connection(
-        &self,
+        self: &Arc<Self>,
         metadata: Metadata,
         rule: SmolStr,
         rule_payload: SmolStr,
@@ -613,8 +666,12 @@ impl Statistics {
             .0
     }
 
+    /// Register a tracked connection and its counters. `self` is taken as
+    /// the `Arc` it lives in because the process lookup the flow may need
+    /// is answered on another thread, into this table: see
+    /// [`Self::publish_connection_app`].
     pub(crate) fn track_connection_with_counters(
-        &self,
+        self: &Arc<Self>,
         metadata: Metadata,
         rule: SmolStr,
         rule_payload: SmolStr,
@@ -623,11 +680,12 @@ impl Statistics {
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
     ) -> (Uuid, Arc<ConnCounters>) {
         let uuid = Uuid::new_v4();
-        let counters = ConnCounters::filed(
+        let (counters, pending) = ConnCounters::filed(
             notes,
             chains.first().and_then(|leaf| self.proxy_counters(leaf)),
             &metadata,
             false,
+            true,
             || Some(self.route(Arc::clone(chains.first()?), via())),
         );
         let info = ConnectionInfo {
@@ -640,6 +698,18 @@ impl Statistics {
             rule_payload,
         };
         self.connections.insert(uuid, info);
+        if let Some(pending) = pending {
+            // Queued only now: the lookup thread publishes into the entry
+            // just listed, and a scan that answered before it was listed
+            // would have found nothing to publish into.
+            pending.submit(
+                &counters,
+                Some(AppTarget {
+                    id: uuid,
+                    stats: Arc::clone(self),
+                }),
+            );
+        }
         (uuid, counters)
     }
 
@@ -663,12 +733,17 @@ impl Statistics {
         route: impl FnOnce() -> Option<Route>,
     ) -> Option<Arc<ConnCounters>> {
         let connections = self.headless_connections.get()?;
-        let counters = ConnCounters::filed(None, None, metadata, false, route);
+        let (counters, pending) = ConnCounters::filed(None, None, metadata, false, false, route);
         // The guard pins this allocation until after its Drop unregisters it.
         // Even after a reload drains the map, a stale guard keeps its address
         // from being reused by a new connection. The address is only a private
         // map key, never dereferenced, and has no cumulative ID limit on 32-bit.
         connections.insert(Arc::as_ptr(&counters).addr(), Arc::clone(&counters));
+        if let Some(pending) = pending {
+            // Headless means no `/connections` entry, so the lookup answers
+            // the ledger alone.
+            pending.submit(&counters, None);
+        }
         Some(counters)
     }
 
@@ -711,6 +786,49 @@ impl Statistics {
             ring.pop_front();
         }
         ring.push_back(closed);
+    }
+
+    /// Publish the app [`crate::app_lookup`] found for a flow, on its
+    /// lookup thread: replace the live entry's metadata with the owner
+    /// filled in, so `GET /connections` names the process that opened the
+    /// flow and not only the traffic ledger.
+    ///
+    /// Idempotent, and it never overwrites an owner an inbound named
+    /// itself — Android's package name, or any future inbound that knows
+    /// better, keeps priority. A flow that already left the live table is
+    /// patched in the recently-closed ring instead, so `GET
+    /// /connections/{id}` agrees with what the live view said before close.
+    /// That ring keeps only the flows that recorded notes, and a close
+    /// landing between the two checks finds neither store: such a flow is
+    /// simply left as it was — never re-listed, and a cancelled entry is
+    /// not resurrected.
+    ///
+    /// The swap replaces the whole `Arc<Metadata>`: `get_mut` serializes
+    /// against the `/connections` view's shard read guards, so a reader
+    /// sees the old metadata or the new one, never a torn mixture.
+    pub(crate) fn publish_connection_app(&self, id: Uuid, local: SocketAddr, info: &ProcessInfo) {
+        if let Some(mut entry) = self.connections.get_mut(&id) {
+            if entry.metadata.process.is_empty() {
+                entry.metadata = Arc::new(crate::match_engine::enriched_with_process(
+                    &entry.metadata,
+                    local,
+                    info,
+                ));
+            }
+            return;
+        }
+        // Bounded by [`RECENTLY_CLOSED_CAPACITY`], and only reached for a
+        // flow whose lookup answered after it closed.
+        let mut ring = self.recently_closed.lock();
+        if let Some(closed) = ring.iter_mut().rev().find(|closed| closed.info.id == id) {
+            if closed.info.metadata.process.is_empty() {
+                closed.info.metadata = Arc::new(crate::match_engine::enriched_with_process(
+                    &closed.info.metadata,
+                    local,
+                    info,
+                ));
+            }
+        }
     }
 
     /// Closed connections that recorded notes, newest first.
@@ -916,6 +1034,157 @@ impl std::io::Write for TimestampBuffer {
 }
 
 #[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use smallvec::smallvec;
+
+    /// The owner a platform lookup would answer for a flow.
+    fn owner() -> ProcessInfo {
+        ProcessInfo {
+            name: "aria2c".into(),
+            path: "/usr/local/bin/aria2c".into(),
+            uid: Some(1000),
+        }
+    }
+
+    /// A tracked connection whose source is no socket of this host, so
+    /// nothing scans it behind the test's back: the lookup is answered by
+    /// hand. Returns its id.
+    fn tracked(stats: &Arc<Statistics>, notes: Option<ConnNotes>) -> Uuid {
+        let metadata = Metadata {
+            network: Network::Tcp,
+            conn_type: meow_common::ConnType::Http,
+            host: "publish.example".into(),
+            // TEST-NET-3: no listener here saw this client's socket.
+            src_ip: Some("192.0.2.7".parse().unwrap()),
+            src_port: 50_000,
+            dst_port: 443,
+            ..Metadata::default()
+        };
+        let chains: SmallVec<[Arc<str>; 1]> = smallvec![Arc::from("DIRECT")];
+        stats
+            .track_connection_with_counters(
+                metadata,
+                "MATCH".into(),
+                "".into(),
+                chains,
+                notes,
+                || None,
+            )
+            .0
+    }
+
+    fn published(stats: &Arc<Statistics>, id: Uuid) -> Arc<Metadata> {
+        let local: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        stats.publish_connection_app(id, local, &owner());
+        Arc::clone(&stats.active_connections()[0].metadata)
+    }
+
+    #[test]
+    fn the_lookup_names_the_live_entry() {
+        let stats = Arc::new(Statistics::new());
+        let id = tracked(&stats, None);
+        assert_eq!(
+            stats.connection_detail(id).unwrap().info.metadata.process,
+            "",
+            "no app before the lookup answers"
+        );
+
+        let after = published(&stats, id);
+        assert_eq!(after.process, "aria2c");
+        assert_eq!(
+            after.process_path, "/usr/local/bin/aria2c",
+            "the bare path, never a ` (user)` decoration"
+        );
+        assert_eq!(after.uid, Some(1000));
+        assert_eq!(
+            after.src_ip.map(|ip| ip.to_canonical()),
+            Some("192.0.2.7".parse().unwrap()),
+            "the client endpoint the lookup depends on stays as it was"
+        );
+        assert_eq!(after.src_port, 50_000);
+
+        // Idempotent: a second answer, whatever it names, cannot move it.
+        stats.publish_connection_app(
+            id,
+            "192.0.2.7:50000".parse().unwrap(),
+            &ProcessInfo {
+                name: "someone-else".into(),
+                path: "/usr/bin/someone-else".into(),
+                uid: Some(0),
+            },
+        );
+        let again = stats.connection_detail(id).unwrap().info.metadata;
+        assert_eq!(again.process, "aria2c");
+        assert_eq!(again.uid, Some(1000));
+    }
+
+    #[test]
+    fn an_owner_the_inbound_named_keeps_priority() {
+        let stats = Arc::new(Statistics::new());
+        let metadata = Metadata {
+            network: Network::Tcp,
+            conn_type: meow_common::ConnType::Tun,
+            process: "com.example.maps".into(),
+            process_path: "/data/app/maps".into(),
+            uid: Some(10_123),
+            ..Metadata::default()
+        };
+        let chains: SmallVec<[Arc<str>; 1]> = smallvec![Arc::from("DIRECT")];
+        let (id, _) = stats.track_connection_with_counters(
+            metadata,
+            "MATCH".into(),
+            "".into(),
+            chains,
+            None,
+            || None,
+        );
+        let local: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        stats.publish_connection_app(id, local, &owner());
+        let after = stats.connection_detail(id).unwrap().info.metadata;
+        assert_eq!(after.process, "com.example.maps");
+        assert_eq!(after.process_path, "/data/app/maps");
+        assert_eq!(after.uid, Some(10_123));
+    }
+
+    #[test]
+    fn a_closed_flow_the_notes_keep_agrees_with_the_live_view() {
+        let stats = Arc::new(Statistics::new());
+        let id = tracked(&stats, Some(ConnNotes::new()));
+        stats.close_connection(id);
+        let local: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        stats.publish_connection_app(id, local, &owner());
+
+        let detail = stats
+            .connection_detail(id)
+            .expect("a flow with notes is kept");
+        assert!(detail.closed);
+        assert_eq!(detail.info.metadata.process, "aria2c");
+        assert_eq!(detail.info.metadata.process_path, "/usr/local/bin/aria2c");
+        assert!(
+            stats.active_connections().is_empty(),
+            "patching a closed entry never re-lists it"
+        );
+    }
+
+    #[test]
+    fn a_closed_flow_without_notes_is_left_alone() {
+        // The recently-closed ring holds only flows that recorded notes, so
+        // for the rest a late answer simply has nowhere to go: no panic, no
+        // resurrection.
+        let stats = Arc::new(Statistics::new());
+        let id = tracked(&stats, None);
+        stats.close_connection(id);
+        let local: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        stats.publish_connection_app(id, local, &owner());
+        assert!(stats.connection_detail(id).is_none());
+        assert!(stats.active_connections().is_empty());
+        // An id no store ever held is a no-op too.
+        stats.publish_connection_app(Uuid::new_v4(), local, &owner());
+    }
+}
+
+#[cfg(test)]
 mod ledger_tests {
     use super::*;
     use meow_common::traffic_ledger::{self, GroupBy, Options, Query};
@@ -927,8 +1196,7 @@ mod ledger_tests {
             host: host.into(),
             ..Metadata::default()
         };
-        let (mut tag, _) =
-            LedgerTag::new(&metadata, false, || Some(Route::from("DIRECT"))).unwrap();
+        let mut tag = LedgerTag::new(&metadata, false, || Some(Route::from("DIRECT"))).unwrap();
         tag.app = OnceLock::new();
         Arc::new(ConnCounters {
             upload: AtomicI::new(0),

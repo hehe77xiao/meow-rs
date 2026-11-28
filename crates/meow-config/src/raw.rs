@@ -262,6 +262,12 @@ pub struct RawConfig {
     /// interface, served by `GET /traffic/ledger` (see
     /// `meow_common::traffic_ledger`). A meow extension; on by default.
     pub traffic_ledger: Option<RawTrafficLedger>,
+    /// `find-process-mode:` — mihomo's switch for how eagerly the engine
+    /// looks up which process opened a flow: `off` / `strict` (the
+    /// default) / `always`. Feeds `GET /connections`'s
+    /// `metadata.process` / `processPath` / `uid` and the traffic ledger's
+    /// per-app rows. See [`RawConfig::find_process_mode`].
+    pub find_process_mode: Option<String>,
     /// Static host mappings, preferred over upstream DNS lookups. Values may
     /// be a single IP, a list of IPs, or one domain-name alias. **Document
     /// order decides same-slot collision winners** and round-trips through
@@ -350,6 +356,16 @@ impl RawConfig {
     /// address ([`crate::parse_tun_config`]).
     pub fn fake_ip_range(&self) -> Option<&str> {
         self.dns.as_ref()?.fake_ip_range.as_deref()
+    }
+
+    /// The `find-process-mode` this config asks for, `strict` when the key
+    /// is absent. Any other spelling is an error, as mihomo's "invalid
+    /// find process mode" is; the value is committed process-wide by
+    /// `meow_common::set_find_process_mode`.
+    pub fn find_process_mode(&self) -> Result<meow_common::FindProcessMode, String> {
+        self.find_process_mode
+            .as_deref()
+            .map_or_else(|| Ok(meow_common::FindProcessMode::default()), str::parse)
     }
 }
 

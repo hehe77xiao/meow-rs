@@ -116,7 +116,7 @@ fn tunnel_side_bookkeeping_does_not_leak() {
     const MAX_SLOPE: f64 = 0.05;
 
     println!("\n── Statistics: track_connection + close_connection churn ──");
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let meta = test_metadata();
     let stats_slope = retained_per_op("track+close", 1_000, 50_000, |_| {
         let id = stats.track_connection(

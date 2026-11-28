@@ -10,6 +10,68 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- **`GET /connections` names the process that opened each flow** —
+  `metadata.process` (the executable's basename), `metadata.processPath`
+  (its full path, undecorated) and `metadata.uid` are filled in from the
+  same platform socket lookup PROCESS-* rules use, on the `meow-app-lookup`
+  thread, so no flow ever waits for a scan and no scan runs on a Tokio
+  worker. It covers every flow whose source is a socket on this host: TUN,
+  redirect, tproxy, and loopback clients of a listener. The lookup is no
+  longer gated on the traffic ledger — a config with `traffic-ledger` off
+  still names the app in the API — and the ledger keeps its own per-app
+  rows as before. A flow is registered before it dials, so its first
+  snapshots may legitimately name no app; `processPath` never gets a
+  ` (username)` suffix (sing-box's decoration splits one binary into
+  several rows for consumers that group by path), and when no owner is
+  known the keys stay present and empty, as mihomo reports them.
+- **`find-process-mode: off | strict | always`** — mihomo's switch, parsed
+  and validated at config load (an unknown name is a config error, as
+  upstream's "invalid find process mode" is), reported by `GET /configs`
+  as the mode that runs, and mutable through `PATCH /configs`. `strict`
+  (the default) resolves flows whose source may be a socket of this host,
+  `always` resolves every flow's — gateway hosts included, where it mostly
+  misses — and `off` performs no eager lookup at all, which also leaves the
+  traffic ledger naming no app. Unlike mihomo, `off` here does not blind
+  PROCESS-NAME / PROCESS-PATH / UID rules: those keep enriching the
+  metadata they match against in every mode.
+- **`dns` nameservers take mihomo's `system`** — a nameserver value of
+  `system` (or `system://`) means the resolvers the *operating system* is
+  configured with, in every list that takes a nameserver: `nameserver`,
+  `fallback`, `default-nameserver`, `proxy-server-nameserver`,
+  `direct-nameserver` and `nameserver-policy` values. It is read from the
+  platform (`/etc/resolv.conf` on Linux/Android/BSD, SystemConfiguration's
+  `State:/Network/Global/DNS` on macOS, which falls back to `resolv.conf`),
+  queried as plain UDP:53 on the host's own links, and re-read every five
+  minutes as the machine roams — a server the platform stopped naming is
+  kept but unused for twelve sweeps, then forgotten, exactly mihomo's
+  `SystemDnsFlushTime`/`SystemDnsDeleteTimes` rule. meow's own DNS listener
+  and the fake-IP range are excluded from the read, so a VPN that repoints
+  the system at meow cannot make a `system` query answer itself. Two honest
+  differences from mihomo: on macOS it reads the real system configuration
+  rather than a `resolv.conf` that is usually absent there (where mihomo
+  quietly ends up on hard-coded `114.114.114.114`/`8.8.8.8`), and when the
+  platform names nothing usable it logs why and queries nothing instead of
+  inventing a public resolver — sending "internal/corporate domain" lookups
+  to a public resolver is the leak ADR-0002 Class A refuses to hide. With TUN +
+  `dns-hijack` the operating system's DNS *is* one of meow's own addresses, so
+  the TUN DNS guard hands `system` the resolvers it saved before repointing
+  them, and clears the override when it restores them (mihomo instead falls
+  back to its hard-coded public pair in that situation).
+  Windows has no platform reader yet, and says so rather than guessing.
+  The same reader now also backs bootstrap when `default-nameserver` is
+  absent, replacing two duplicated `resolv.conf` parsers.
+- **The `#` fragment of a nameserver entry is mihomo's grammar** — a bare
+  token there is the proxy tag on every form
+  (`https://1.1.1.1/dns-query#proxy` routes DoH through the group named
+  `proxy`, which is what mihomo does and what mihomo-dialect generators
+  write), and `key=value` segments are per-entry parameters: `#sni=` (the
+  SNI override, which mihomo has no spelling for), `#h3=true|false|prefer`
+  and `#proxy=NAME`. mihomo's other per-entry parameters (`ecs=`,
+  `ecs-override=`, `disable-ipv4=`, `disable-ipv6=`, `disable-qtype-<n>=`)
+  parse and are reported once as ignored rather than silently dropped; any
+  other key is a config error. For a config written before this grammar, a
+  bare token that names no configured proxy keeps its old meaning — the
+  SNI — with one warning naming `#sni=`.
 - **`support-x25519mlkem768: true`** — REALITY now offers an
   X25519MLKEM768 key share (its own X25519 key) ahead of X25519, which
   Xray REALITY servers >= 26.9.8 require; the REALITY ClientVer is a
@@ -70,6 +132,33 @@ the canonical, in-repo source a release is cut from.
 
 ### Changed
 
+- **Breaking, nameserver config dialect: `#` is mihomo's tag-and-parameter
+  fragment, not the SNI.** A bare `#token` on a `tls://` / `https://` /
+  `quic://` entry is now the proxy tag, so a config that wrote
+  `tls://8.8.8.8:853#dns.google` for SNI reads it as a proxy named
+  `dns.google`; the SNI spelling is `#sni=dns.google`. Configs written the
+  old way keep working by fallback — a bare token that names no configured
+  proxy becomes the SNI, with one warning naming the new spelling — so what
+  actually changes behaviour is an entry whose SNI happens to equal the name
+  of a configured proxy (it now routes through that proxy, as mihomo would)
+  and a parameter section written *after* the fragment (`#Main?proxy=Q`),
+  which is now an error because mihomo keeps that `?` inside the fragment.
+  `NameServerUrl`'s `Display`, the API labels and `POST /api/config/save`
+  follow the new grammar: a derived SNI prints nothing, an override prints
+  `#sni=host`, and `system` prints `system://` rather than freezing whatever
+  the OS offered at save time.
+- **meow-dns public API:** `NameServerUrl` gains the `System` variant;
+  `NameServerEntry` gains `proxy_from_fragment` (was the tag written as
+  mihomo writes it, i.e. ambiguously) and `mihomo_only_params` (parameters
+  mihomo acts on that meow-rs ignores); `NameServerUrl::parse` now refuses a
+  bare fragment token instead of reading it as SNI, because a URL on its own
+  has no slot for a proxy tag — parse nameserver config through
+  `NameServerEntry::parse`. New module `meow_dns::system_dns` exposes
+  `read_platform`, `upstreams` and `set_system_dns_avoid`.
+- **`nameserver-policy` load errors name what was dropped.** The Class A
+  failure read "has no valid nameservers after skipping unsupported
+  entries"; it now lists the values that were skipped, and a nameserver
+  parse error says which `dns:` list it came from.
 - **meow-rules public API:** `MrsError::WrongFormat` carries the
   expected magic (`'MRS!'` vs `'MRS\x01'`) instead of being a unit
   variant, and `UpstreamRuleSetReader::for_each_domain` returns
@@ -84,6 +173,12 @@ the canonical, in-repo source a release is cut from.
   healthcheck` and the `testUrl`/`expectedStatus` API echo, as upstream's
   unconditionally built `HealthCheck` does. An `enable: true` block with
   no `url` warns too (no probes upstream either).
+- **Embedder API:** `Statistics::track_connection` now takes `self:
+  &Arc<Self>` (it hands the `Arc` to the process-lookup thread, which
+  publishes the owner it finds back into the entry) and
+  `ConnectionGuard::track` takes `&Arc<Statistics>`. Callers that held a
+  bare `&Statistics` pass the `Arc` the statistics live in instead —
+  `Tunnel::statistics()` already returns one.
 
 ### Fixed
 

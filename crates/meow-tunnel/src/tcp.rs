@@ -164,7 +164,7 @@ impl std::fmt::Display for DialVia<'_> {
 
 impl<'a> ConnectionGuard<'a> {
     fn track_named(
-        stats: &'a Statistics,
+        stats: &'a Arc<Statistics>,
         metadata: &Metadata,
         rule: SmolStr,
         rule_payload: SmolStr,
@@ -206,8 +206,11 @@ impl<'a> ConnectionGuard<'a> {
 
     /// Register a connection for cancellation and, when enabled, API details.
     /// Headless tracking discards the metadata, rule and chain arguments.
+    /// The `Arc` is the one the statistics live in: a flow whose owning
+    /// process has to be looked up is published back into this table from
+    /// the `meow-app-lookup` thread (see `crate::app_lookup`).
     pub fn track(
-        stats: &'a Statistics,
+        stats: &'a Arc<Statistics>,
         metadata: Metadata,
         rule: SmolStr,
         rule_payload: SmolStr,
@@ -831,7 +834,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_before_first_poll_does_not_start_dial() {
-        let stats = Statistics::new();
+        let stats = Arc::new(Statistics::new());
         let guard =
             ConnectionGuard::track(&stats, metadata(), "MATCH".into(), "".into(), smallvec![]);
         stats.close_connection(guard.id().expect("full tracking has an API ID"));
@@ -843,7 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_cancels_pending_future_and_drops_its_resources() {
-        let stats = Statistics::new();
+        let stats = Arc::new(Statistics::new());
         let guard =
             ConnectionGuard::track(&stats, metadata(), "MATCH".into(), "".into(), smallvec![]);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -862,7 +865,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_all_counts_requests_and_cancels_each_connection() {
-        let stats = Statistics::new();
+        let stats = Arc::new(Statistics::new());
         let first =
             ConnectionGuard::track(&stats, metadata(), "MATCH".into(), "".into(), smallvec![]);
         let second =
@@ -886,7 +889,7 @@ mod tests {
 
     #[test]
     fn guard_removes_entry_on_drop() {
-        let stats = Statistics::new();
+        let stats = Arc::new(Statistics::new());
         {
             let _g = ConnectionGuard::track(
                 &stats,
@@ -906,7 +909,7 @@ mod tests {
 
     #[test]
     fn guard_removes_entry_on_unwind() {
-        let stats = Statistics::new();
+        let stats = Arc::new(Statistics::new());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _g = ConnectionGuard::track(
                 &stats,
@@ -928,7 +931,7 @@ mod tests {
 
     #[test]
     fn multiple_guards_independent() {
-        let stats = Statistics::new();
+        let stats = Arc::new(Statistics::new());
         let g1 = ConnectionGuard::track(
             &stats,
             metadata(),

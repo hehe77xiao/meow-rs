@@ -785,6 +785,10 @@ struct ConfigResponse {
     ipv6: bool,
     #[serde(rename = "unified-delay")]
     unified_delay: bool,
+    /// `find-process-mode` as it runs now: how eagerly the owner of a flow
+    /// is looked up for `GET /connections` and the traffic ledger.
+    #[serde(rename = "find-process-mode")]
+    find_process_mode: String,
     /// Whether the TUN listener is currently running (issue #326).
     /// Mirrors `tun.enable` from the raw config and reflects actual
     /// runtime state so nyanpasu can correctly render its toggle.
@@ -816,6 +820,9 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         ipv6: meow_config::effective_ipv6(raw.ipv6),
         // The live setting, as mihomo reports `UnifiedDelay.Load()`.
         unified_delay: meow_proxy::health::unified_delay(),
+        // Likewise the mode the lookup thread runs under, not merely the
+        // committed text: `off` means `/connections` carries no app.
+        find_process_mode: meow_common::find_process_mode().to_string(),
         tun_enable: tun_running,
         tun: TunFields::reported(raw.tun.as_ref(), tun_running),
     })
@@ -916,6 +923,11 @@ struct UpdateConfigRequest {
     mode: Option<String>,
     #[serde(rename = "log-level")]
     log_level: Option<String>,
+    /// mihomo's `find-process-mode`: `off` / `strict` / `always`. Mutable
+    /// here as it is upstream; the change takes effect for the flows
+    /// registered after it.
+    #[serde(rename = "find-process-mode")]
+    find_process_mode: Option<String>,
     tun: Option<TunFields>,
 }
 
@@ -933,6 +945,15 @@ async fn update_configs(
             return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
         }
     }
+    // `find-process-mode`: mihomo's three names, anything else a 400 like
+    // an unknown `mode`.
+    let find_process_mode = match body.find_process_mode.as_deref() {
+        Some(value) => match value.parse::<meow_common::FindProcessMode>() {
+            Ok(mode) => Some(mode),
+            Err(_) => return msg_err(StatusCode::BAD_REQUEST, "Body invalid"),
+        },
+        None => None,
+    };
 
     // Enter the shared mutation lane before applying anything: a bare
     // `raw_config.write()` here would race a concurrent PUT /configs,
@@ -1003,6 +1024,14 @@ async fn update_configs(
     }
     if let Some(level) = body.log_level {
         raw.log_level = Some(level);
+    }
+    if let Some(mode) = find_process_mode {
+        // Committed as the config text and applied at once: the lookup
+        // thread decides per flow, so flows already registered keep the
+        // mode they were registered under.
+        raw.find_process_mode = Some(mode.to_string());
+        meow_common::set_find_process_mode(mode);
+        info!("find-process-mode changed to {mode}");
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1440,6 +1469,11 @@ async fn apply_raw_to_tunnel(
     // below); the resolved bound is replayed at the commit point.
     let tcp_idle_timeout =
         resolve_tcp_idle_timeout(&raw).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    // `find-process-mode` likewise: validated like `build_config` has it,
+    // committed process-wide at the commit point, so the committed document
+    // and the mode `/connections` and the ledger run under cannot diverge.
+    let find_process_mode = meow_config::resolve_find_process_mode(&raw)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let expected_groups: Vec<String> = raw
         .proxy_groups
         .as_deref()
@@ -1538,6 +1572,10 @@ async fn apply_raw_to_tunnel(
     state.tunnel.update_routing(proxies, rules, dialer_registry);
     state.tunnel.set_connection_notes(connection_notes);
     state.tunnel.set_tcp_idle_timeout(tcp_idle_timeout);
+    // The eager process-lookup switch of the committed document, for
+    // `/connections` and the traffic ledger. The lookup decides per flow,
+    // so flows already registered keep the mode they were registered under.
+    meow_common::set_find_process_mode(find_process_mode);
     // Commit point reached: every fallible check passed. The candidate's
     // provider sets become the live registries — the rules and DNS
     // `rule-set:` matchers installed above already reference these Arcs
@@ -1778,9 +1816,13 @@ fn dns_uses_proxy_refs(raw: &RawConfig) -> bool {
     let Some(dns) = raw.dns.as_ref() else {
         return false;
     };
-    // Decide from the parsed entry, not a raw `#`: on `tls://` / `https://`
-    // the fragment is SNI (`tls://1.1.1.1#dns.google`), not a proxy tag. An
-    // unparseable entry fails the DNS build itself, so it is no ref here.
+    // Decide from the parsed entry, not a raw `#`: the fragment is mihomo's
+    // tag-and-parameter list (`tls://1.1.1.1#Proxy` tags the proxy `Proxy`,
+    // `#sni=dns.google` overrides the SNI). An entry whose tag this resolver
+    // layer would later fall back to an SNI for — a bare token naming no
+    // proxy, as older configs wrote — counts as a ref here too, which only
+    // over-triggers a rebuild. An unparseable entry fails the DNS build
+    // itself, so it is no ref here.
     let tagged =
         |s: &str| meow_dns::NameServerEntry::parse(s).is_ok_and(|entry| entry.proxy.is_some());
     let urls_tagged = |urls: &Option<Vec<String>>| {
@@ -3595,6 +3637,28 @@ async fn put_configs(
         }
     };
 
+    // Same admission contract for `find-process-mode`: an unknown spelling
+    // is a hard config error at boot (`build_config`), so it must gate this
+    // commit too. `force` keeps the running mode and rewrites the committed
+    // field to it, exactly as `tcp-idle-timeout` above: the warm-path
+    // commits re-resolve the key on every mutation, so persisting the
+    // invalid value would make every later unrelated commit fail here.
+    let find_process_mode = match meow_config::resolve_find_process_mode(&raw_config) {
+        Ok(mode) => mode,
+        Err(e) => {
+            if force {
+                let msg = e.to_string();
+                tracing::error!("config reload forced despite {msg}");
+                forced.push(msg);
+                let running = meow_common::find_process_mode();
+                raw_config.find_process_mode = Some(running.to_string());
+                running
+            } else {
+                return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
+            }
+        }
+    };
+
     // Same admission contract for `tcp-keepalive*`: the rebuild never sees
     // general fields either, so their semantic validation must gate
     // persistence here — committed unchecked, the next boot's
@@ -3855,6 +3919,9 @@ async fn put_configs(
         .tunnel
         .set_connection_notes(raw_config.connection_notes.unwrap_or(false));
     state.tunnel.set_tcp_idle_timeout(tcp_idle_timeout);
+    // The committed document's eager process-lookup switch, for
+    // `/connections` and the traffic ledger.
+    meow_common::set_find_process_mode(find_process_mode);
     if dropped > 0 {
         tracing::warn!(
             connections_dropped = dropped,
@@ -4726,26 +4793,31 @@ mod tests {
         assert_eq!(parse_connections_interval(None), Some(1000));
     }
 
-    /// On `tls://` / `https://` the `#` fragment is SNI, not a proxy tag —
-    /// it must not force a DNS rebuild on every commit. A plain-form
-    /// `#name` in any list (including `direct-nameserver`) still does.
+    /// `#sni=host` in the fragment is a parameter, not a proxy tag — it must
+    /// not force a DNS rebuild on every commit. A bare `#name`, on any form
+    /// (mihomo's spelling), and a plain-form `#name` in any list (including
+    /// `direct-nameserver`) both do.
     #[test]
-    fn sni_fragment_is_not_a_dns_proxy_ref() {
+    fn sni_parameter_is_not_a_dns_proxy_ref() {
         let raw = |yaml: &str| -> RawConfig { serde_saphyr::from_str(yaml).unwrap() };
         for list in ["nameserver", "direct-nameserver", "proxy-server-nameserver"] {
             assert!(
                 !dns_uses_proxy_refs(&raw(&format!(
-                    "dns:\n  {list}:\n    - tls://1.1.1.1#dns.google\n    - https://1.1.1.1/dns-query#cloudflare-dns.com\n"
+                    "dns:\n  {list}:\n    - tls://1.1.1.1#sni=dns.google\n    - https://1.1.1.1/dns-query#sni=cloudflare-dns.com\n"
                 ))),
-                "{list}: SNI fragment counted as a proxy ref"
+                "{list}: '#sni=' counted as a proxy ref"
             );
             assert!(
                 dns_uses_proxy_refs(&raw(&format!("dns:\n  {list}:\n    - 8.8.8.8#P\n"))),
                 "{list}: plain `#name` must count as a proxy ref"
             );
+            assert!(
+                dns_uses_proxy_refs(&raw(&format!("dns:\n  {list}:\n    - tls://1.1.1.1#P\n"))),
+                "{list}: an encrypted `#name` is mihomo's tag and must count"
+            );
         }
         assert!(!dns_uses_proxy_refs(&raw(
-            "dns:\n  nameserver-policy:\n    'example.com': tls://1.1.1.1#dns.google\n"
+            "dns:\n  nameserver-policy:\n    'example.com': tls://1.1.1.1#sni=dns.google\n"
         )));
         assert!(dns_uses_proxy_refs(&raw(
             "dns:\n  nameserver-policy:\n    'example.com': [tcp://1.1.1.1#P]\n"

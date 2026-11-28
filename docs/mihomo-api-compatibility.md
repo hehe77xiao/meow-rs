@@ -24,7 +24,7 @@ Status meanings:
 | `GET /group[/{name}]` | Compatible | Lists and returns groups only. |
 | `GET /group/{name}/delay` | Compatible | Unfixes automatic groups before the batch probe; maps each member that passed within `timeout` to its delay, leaving out the rest, and is 504 only when none passed. |
 | `GET /traffic` | Compatible | HTTP newline-delimited JSON and WebSocket, including current and total counters. |
-| `GET /connections` | Partial | HTTP snapshot and WebSocket interval mode are implemented; `metadata.dscp` is always a number (`0` when the inbound saw none); UDP sessions are not tracked. |
+| `GET /connections` | Partial | HTTP snapshot and WebSocket interval mode are implemented; `metadata.dscp` is always a number (`0` when the inbound saw none); UDP sessions are not tracked. `metadata.process` (executable basename), `metadata.processPath` (full path, never decorated with a username) and `metadata.uid` name the process that opened a flow whose source is a socket on this host — a loopback or LAN client of a listener, or this host's own traffic through TUN / redirect / tproxy. The owner is found off the flow's path, so a flow's first snapshots may name no app; the keys are always present, empty when no owner is known. `find-process-mode` switches the lookup (see the `/configs` row). |
 | `DELETE /connections[/{id}]` | Compatible | Closes one or all tracked connections. |
 | `GET /logs` | Compatible | HTTP/WebSocket and plain/structured formats are supported. |
 | `GET /memory` | Compatible | HTTP/WebSocket; each client starts with the mihomo-compatible zero frame. |
@@ -34,7 +34,7 @@ Status meanings:
 | `GET /providers/proxies/{name}/healthcheck` | Compatible | Uses provider health-check configuration and returns 204. |
 | `GET /providers/proxies/{provider}/{proxy}[/healthcheck]` | Compatible | Provider member detail and delay probe; members carry `provider-name`. |
 | `GET/PUT /providers/rules[/{name}]` | Compatible | Includes format (`YamlRule`, `TextRule` or `MrsRule`: what the payload parsed as), vehicle type, rule count, and RFC 3339 update time. |
-| `GET/PATCH /configs` | Partial | Mode, log level and `tun` are mutable. A `tun` patch is merged over the current section and the TUN listener is started, stopped or restarted from the result, matching mihomo, with two differences: an omitted `enable` keeps the current state instead of turning TUN off, and a TUN that fails to start answers 500 instead of 204. Only the `tun` keys meow implements apply; the rest are ignored. `GET` reports `tun` with `enable` as the running state. Ports, `allow-lan`, `bind-address`, `ipv6`, `sniffing`, `tcp-concurrent`, `find-process-mode`, `interface-name`, TUIC and the other dynamic listeners are unavailable. |
+| `GET/PATCH /configs` | Partial | Mode, log level, `find-process-mode` and `tun` are mutable. A `tun` patch is merged over the current section and the TUN listener is started, stopped or restarted from the result, matching mihomo, with two differences: an omitted `enable` keeps the current state instead of turning TUN off, and a TUN that fails to start answers 500 instead of 204. Only the `tun` keys meow implements apply; the rest are ignored. `GET` reports `tun` with `enable` as the running state, and `find-process-mode` as it runs (`off` / `strict` / `always`; `strict` when unset — it gates the flow-owner lookup behind `GET /connections`'s `process` / `processPath` / `uid` and the ledger's per-app rows, and unlike mihomo leaves PROCESS-* rule matching alone). Ports, `allow-lan`, `bind-address`, `ipv6`, `sniffing`, `tcp-concurrent`, `interface-name`, TUIC and the other dynamic listeners are unavailable. |
 | `PUT /configs` | Partial | Reloads proxies/rules/mode while retaining providers and selection persistence; the DNS runtime is republished on input changes and the TUN listener restarts on `tun:` diffs, but ordinary listener hot replacement is unavailable. A JSON config document is legal YAML 1.2 input, but map order then comes from the submitted text's literal order — meow-rs never re-sorts, so clients needing deterministic `nameserver-policy`/`hosts` order should submit YAML. |
 | `POST /cache/dns/flush` | Compatible | Clears resolver cache. |
 | `POST /cache/fakeip/flush` | Compatible | Clears fake-IP allocations. |
@@ -43,6 +43,39 @@ Authentication matches mihomo: ordinary HTTP requires the exact
 `Authorization: Bearer <secret>` scheme, while WebSocket upgrades may instead
 use `?token=<secret>`. Authentication failures use
 `{"message":"Unauthorized"}`.
+
+### Which process opened a flow
+
+`GET /connections` (the HTTP snapshot and the WebSocket interval mode) and
+`GET /connections/{id}` report the owner of a flow under three `metadata`
+keys, the way mihomo and sing-box do:
+
+| Field | Value |
+|---|---|
+| `process` | basename of the executable; the package name when an inbound (an Android VPN) names the owner itself |
+| `processPath` | full executable path, with no decorations |
+| `uid` | the real uid as a number, `null` when unknown |
+
+- Never a ` (user)` suffix inside `processPath`. sing-box renders
+  `/Users/me/.local/bin/opencode (me)`, which splits one binary into several
+  rows for any consumer grouping by path; a meow-sourced path needs no
+  stripping at the consumer's end.
+- The keys are always present, `""` / `null` when no owner is known — today's
+  shape, and what panels that read `metadata.process || ''` expect.
+- `sourceIP` / `sourcePort` keep reporting the client-side socket endpoint
+  unchanged: a consumer may run its own lookup from them, and meow's own
+  lookup depends on that pair.
+- A flow is registered before it dials so an in-flight dial stays
+  cancellable, so its first snapshots may legitimately name no app; the
+  owner lands once the lookup thread has scanned for it. No flow ever waits
+  for that scan and it never runs on a Tokio worker. A flow that closed
+  before the answer arrived is still patched in the closed view — which
+  keeps only the flows that recorded notes (`connection-notes`).
+- Scope is the live table: UDP sessions are not tracked in `/connections`,
+  so no UDP flow appears there whatever the mode. `find-process-mode`
+  (`strict` by default, `always`, `off`) decides how eagerly the owner is
+  looked up; `off` leaves these fields empty and also stops the traffic
+  ledger naming apps.
 
 ## Deliberate gaps
 

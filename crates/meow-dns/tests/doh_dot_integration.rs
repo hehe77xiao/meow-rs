@@ -17,7 +17,7 @@ use meow_trie::DomainTrie;
 #[tokio::test]
 #[ignore]
 async fn dot_resolves_example_com() {
-    let main = vec![NameServerUrl::parse("tls://1.1.1.1:853#cloudflare-dns.com").unwrap()];
+    let main = vec![NameServerUrl::parse("tls://1.1.1.1:853#sni=cloudflare-dns.com").unwrap()];
     let resolver = Resolver::new_with_bootstrap(
         main,
         vec![],
@@ -42,7 +42,8 @@ async fn dot_resolves_example_com() {
 #[tokio::test]
 #[ignore]
 async fn doh_resolves_example_com() {
-    let main = vec![NameServerUrl::parse("https://1.1.1.1/dns-query#cloudflare-dns.com").unwrap()];
+    let main =
+        vec![NameServerUrl::parse("https://1.1.1.1/dns-query#sni=cloudflare-dns.com").unwrap()];
     let resolver = Resolver::new_with_bootstrap(
         main,
         vec![],
@@ -65,7 +66,7 @@ async fn doh_resolves_example_com() {
 #[tokio::test]
 #[ignore]
 async fn dot_bogus_sni_fails_cert_validation() {
-    let main = vec![NameServerUrl::parse("tls://1.1.1.1:853#wrong.example").unwrap()];
+    let main = vec![NameServerUrl::parse("tls://1.1.1.1:853#sni=wrong.example").unwrap()];
     let resolver = Resolver::new_with_bootstrap(
         main,
         vec![],
@@ -93,7 +94,7 @@ async fn dot_bogus_sni_fails_cert_validation() {
 #[tokio::test]
 #[ignore]
 async fn doh_bogus_sni_fails_cert_validation() {
-    let main = vec![NameServerUrl::parse("https://1.1.1.1/dns-query#wrong.example").unwrap()];
+    let main = vec![NameServerUrl::parse("https://1.1.1.1/dns-query#sni=wrong.example").unwrap()];
     let resolver = Resolver::new_with_bootstrap(
         main,
         vec![],
@@ -120,7 +121,7 @@ async fn doh_bogus_sni_fails_cert_validation() {
 #[tokio::test]
 #[ignore]
 async fn dot_hostname_with_bootstrap_resolves() {
-    let main = vec![NameServerUrl::parse("tls://dns.google:853#dns.google").unwrap()];
+    let main = vec![NameServerUrl::parse("tls://dns.google:853#sni=dns.google").unwrap()];
     let default_ns = vec![NameServerUrl::parse("8.8.8.8").unwrap()];
     let resolver = Resolver::new_with_bootstrap(
         main,

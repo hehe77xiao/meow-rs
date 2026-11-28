@@ -126,6 +126,12 @@ pub struct GeneralConfig {
     /// directions for this long is torn down. `None` disables the bound
     /// (`tcp-idle-timeout: 0`).
     pub tcp_idle_timeout: Option<std::time::Duration>,
+    /// `find-process-mode` — how eagerly the engine looks up the process
+    /// that opened a flow, for `/connections`' app fields and the traffic
+    /// ledger's per-app rows. Committed process-wide by
+    /// `meow_common::set_find_process_mode`; PROCESS-* rules stay lazy in
+    /// every mode.
+    pub find_process_mode: meow_common::FindProcessMode,
 }
 
 /// Single source of truth for the effective `ipv6` setting of a config
@@ -4574,6 +4580,20 @@ pub fn resolve_tcp_idle_timeout(
     }
 }
 
+/// Resolve `find-process-mode` into the eager process-lookup switch:
+/// mihomo's three names, `strict` when the key is absent and an error on
+/// any other spelling (upstream's "invalid find process mode").
+///
+/// `PUT`/`PATCH /configs` call it both to validate a candidate and to
+/// hot-apply it — the mode is committed process-wide at the commit point —
+/// so boot and reload can never diverge on it.
+pub fn resolve_find_process_mode(
+    raw: &raw::RawConfig,
+) -> Result<meow_common::FindProcessMode, anyhow::Error> {
+    raw.find_process_mode()
+        .map_err(|e| anyhow::anyhow!("find-process-mode: {e}"))
+}
+
 /// Build the authoritative list of named listeners from the raw config.
 /// Merges shorthand fields with the `listeners:` array and validates:
 ///   - No duplicate ports (Class A per ADR-0002)
@@ -4822,6 +4842,9 @@ pub async fn build_config(
     // persistence and hot-apply on so a committed document cannot fail
     // this boot path.
     let tcp_idle_timeout = resolve_tcp_idle_timeout(&raw)?;
+    // `find-process-mode` — validated here and committed process-wide by
+    // the app, exactly as `PUT /configs` does at its commit point.
+    let find_process_mode = resolve_find_process_mode(&raw)?;
 
     let general = GeneralConfig {
         mode,
@@ -4832,6 +4855,7 @@ pub async fn build_config(
         connection_notes: raw.connection_notes.unwrap_or(false),
         logbook: raw::RawLogbook::enabled(raw.logbook.as_ref()),
         tcp_idle_timeout,
+        find_process_mode,
     };
 
     // Registry the provider nodes' `dialer-proxy` targets resolve against

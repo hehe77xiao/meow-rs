@@ -2596,6 +2596,7 @@ dependencies = [
  "futures",
  "hickory-proto",
  "ipnet",
+ "libc",
  "lru 0.18.5",
  "maxminddb",
  "meow-common",
@@ -2610,6 +2611,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "sysinfo",
+ "system-configuration",
  "thiserror 2.0.21",
  "tokio",
  "tokio-boring",
@@ -4368,6 +4370,17 @@ dependencies = [
  "ntapi",
  "rayon",
  "windows 0.57.0",
+]
+
+[[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags",
+ "core-foundation",
+ "system-configuration-sys",
 ]
 
 [[package]]

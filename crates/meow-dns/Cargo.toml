@@ -64,6 +64,21 @@ smol_str = { workspace = true }
 # we just fixed. Cost is negligible (one proc-macro crate, build-time only).
 async-trait = { workspace = true }
 
+# A `system` nameserver reads the operating system's own resolvers:
+# `/etc/resolv.conf` on Unix, SystemConfiguration on macOS
+# (`system_dns.rs`). The binding crate rather than hand-rolled
+# CoreFoundation FFI: 0.8 depends on core-foundation 0.10 — the version
+# this workspace already resolves, so no second copy — and both
+# dependencies land only in the binaries of their own platform.
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.8"
+
+# `system_dns.rs` turns a resolv.conf IPv6 zone (`fe80::1%en0`) into a
+# `scope_id` through `if_nametoindex(3)`; without the scope a link-local
+# system resolver cannot be dialed.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 sysinfo = "0.32"

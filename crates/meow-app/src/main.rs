@@ -1512,6 +1512,10 @@ async fn run(
     tunnel.set_mode(config.general.mode);
     tunnel.set_connection_notes(config.general.connection_notes);
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
+    // How eagerly the app of a flow is looked up, for `/connections` and
+    // the traffic ledger. Process-wide like the ledger's own switches;
+    // `PUT`/`PATCH /configs` re-apply it at their commit points.
+    meow_common::set_find_process_mode(config.general.find_process_mode);
     tunnel.update_routing(config.proxies, config.rules, config.dialer_registry);
     tunnel.spawn_background_tasks();
 

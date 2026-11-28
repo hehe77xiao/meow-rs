@@ -248,7 +248,7 @@ pub async fn maybe_enrich_with_process_async(metadata: &Metadata) -> Option<Meta
     }
     let local = SocketAddr::new(src_ip, metadata.src_port);
     let info = find_process_async(metadata.network, local).await?;
-    Some(enriched_with_process(metadata, local, info))
+    Some(enriched_with_process(metadata, local, &info))
 }
 
 /// Synchronous variant retained for non-async callers and tests. Async
@@ -265,13 +265,19 @@ pub fn maybe_enrich_with_process(metadata: &Metadata) -> Option<Metadata> {
     }
     let local = SocketAddr::new(src_ip, metadata.src_port);
     let info = find_process(metadata.network, local)?;
-    Some(enriched_with_process(metadata, local, info))
+    Some(enriched_with_process(metadata, local, &info))
 }
 
-fn enriched_with_process(
+/// Fill `metadata`'s app fields from a lookup of `local`: the name and path
+/// the platform found, and its uid when the metadata has none. Shared by
+/// the rule-matching path ([`maybe_enrich_with_process`]) and the
+/// `/connections` publisher (`Statistics::publish_connection_app`), so the
+/// copy a rule matches against and the copy a panel reads can never
+/// drift.
+pub(crate) fn enriched_with_process(
     metadata: &Metadata,
     local: SocketAddr,
-    info: meow_common::ProcessInfo,
+    info: &meow_common::ProcessInfo,
 ) -> Metadata {
     trace!(
         name = %info.name,
@@ -281,8 +287,8 @@ fn enriched_with_process(
         "match_engine: enriched metadata with process info",
     );
     let mut enriched = metadata.clone();
-    enriched.process = info.name.into();
-    enriched.process_path = info.path.into();
+    enriched.process = info.name.as_str().into();
+    enriched.process_path = info.path.as_str().into();
     if enriched.uid.is_none() {
         enriched.uid = info.uid;
     }

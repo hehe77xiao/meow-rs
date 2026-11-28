@@ -411,6 +411,12 @@ fn url_to_plain_socketaddr(url: &NameServerUrl) -> SocketAddr {
         NameServerUrl::RCode { .. } => {
             unreachable!("rcode default-nameserver does not have a socket address")
         }
+        // Expanded into one client for the whole set, not one address;
+        // `new_with_bootstrap_with_proxies` handles that form before
+        // reaching here.
+        NameServerUrl::System => {
+            unreachable!("system default-nameserver stands for a set, not one address")
+        }
     }
 }
 
@@ -418,35 +424,16 @@ fn url_to_plain_socketaddr(url: &NameServerUrl) -> SocketAddr {
 /// nameservers when `default-nameserver` is absent but an encrypted upstream
 /// (DoH/DoT) carries a hostname that must be resolved first.
 ///
-/// Unix: parse `/etc/resolv.conf` `nameserver` lines (port 53, UDP). Other
-/// platforms — or a missing / unreadable resolv.conf yielding no addresses —
-/// fall back to well-known public resolvers so bootstrap still succeeds in an
-/// unconfigured environment. This mirrors mihomo's behaviour and the helper of
-/// the same name in `meow-config::ech_dns`; the logic is duplicated rather than
-/// shared because `meow-config` depends on `meow-dns`, not the reverse.
+/// The platform read itself lives in [`crate::system_dns`] — the same source
+/// a `system` nameserver uses, so `/etc/resolv.conf` on Linux, the
+/// SystemConfiguration store on macOS, one shared five-minute cache. Here a
+/// platform that names nothing usable falls back to well-known public
+/// resolvers: bootstrap only has to reach an upstream's own hostname, so an
+/// arbitrary public resolver is enough and failing the whole config would be
+/// worse. A `system` *nameserver* does not get that fallback — the queries
+/// routed to it are the ones a config expects answered locally.
 async fn system_nameservers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("nameserver") else {
-                    continue;
-                };
-                let token = rest.split_whitespace().next().unwrap_or("");
-                // Strip an optional IPv6 zone identifier (`fe80::1%en0`):
-                // `IpAddr::from_str` rejects the `%zone` suffix.
-                let addr_str = token.split('%').next().unwrap_or(token);
-                if let Ok(ip) = addr_str.parse::<IpAddr>() {
-                    out.push(SocketAddr::new(ip, 53));
-                }
-            }
-        }
-    }
+    let mut out = crate::system_dns::upstreams();
     if out.is_empty() {
         // Fallback: well-known public resolvers.
         out.push(SocketAddr::from(([1, 1, 1, 1], 53)));
@@ -719,10 +706,7 @@ fn encrypted_upstream_label(url: &NameServerUrl) -> Option<String> {
     match url {
         NameServerUrl::Tls { addr, port, sni } => {
             let mut label = format!("tls://{}", authority_label(addr, *port, 853));
-            if sni != &addr.to_string() {
-                label.push('#');
-                label.push_str(sni);
-            }
+            push_sni(&mut label, addr, sni);
             Some(label)
         }
         NameServerUrl::Https {
@@ -744,21 +728,25 @@ fn encrypted_upstream_label(url: &NameServerUrl) -> Option<String> {
                     label.push_str("h3=true");
                 }
             }
-            if sni != &addr.to_string() {
-                label.push('#');
-                label.push_str(sni);
-            }
+            push_sni(&mut label, addr, sni);
             Some(label)
         }
         NameServerUrl::Quic { addr, port, sni } => {
             let mut label = format!("quic://{}", authority_label(addr, *port, 853));
-            if sni != &addr.to_string() {
-                label.push('#');
-                label.push_str(sni);
-            }
+            push_sni(&mut label, addr, sni);
             Some(label)
         }
         _ => None,
+    }
+}
+
+/// Append the SNI override to an upstream label, spelled the way the config
+/// spells it now (`#sni=host`) so a label copied back into a config means the
+/// same thing. Only an override is shown: the derived SNI equals the host.
+fn push_sni(label: &mut String, addr: &HostOrIp, sni: &str) {
+    if sni != addr.to_string().as_str() {
+        label.push_str("#sni=");
+        label.push_str(sni);
     }
 }
 
@@ -1067,7 +1055,7 @@ impl Resolver {
             let bootstrap_clients: Vec<Arc<DnsClient>> = if default_ns.is_empty() {
                 let system = system_nameservers().await;
                 tracing::warn!(
-                    "default-nameserver not configured; bootstrapping '{}' via system DNS ({} server(s) from /etc/resolv.conf or hardcoded fallback)",
+                    "default-nameserver not configured; bootstrapping '{}' via system DNS ({} server(s) from the platform or hardcoded fallback)",
                     first_encrypted_with_hostname.as_deref().unwrap_or("?"),
                     system.len(),
                 );
@@ -1081,6 +1069,7 @@ impl Resolver {
                     .map(|ns| {
                         let c = match ns {
                             NameServerUrl::RCode { code, .. } => DnsClient::rcode(*code),
+                            NameServerUrl::System => DnsClient::system(),
                             NameServerUrl::Tcp { .. } => {
                                 DnsClient::tcp(url_to_plain_socketaddr(ns))
                             }
@@ -1247,6 +1236,11 @@ impl Resolver {
                 };
                 return Arc::new(client);
             }
+            // mihomo's `system`: the operating system's own resolvers, as a
+            // set that is re-read as the host roams (`system_dns`). A proxy
+            // tag on it is dropped — those servers are reached over the
+            // host's own links, and upstream ignores the tag here too.
+            NameServerUrl::System => return Arc::new(DnsClient::system()),
         };
         let label = encrypted_upstream_label(url);
         let client = match url {
@@ -1311,6 +1305,9 @@ impl Resolver {
             }
             NameServerUrl::RCode { .. } => {
                 unreachable!("rcode nameservers return before socket client construction")
+            }
+            NameServerUrl::System => {
+                unreachable!("system nameservers return before socket client construction")
             }
         };
         let client = match label {
@@ -2565,25 +2562,25 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[test]
     fn build_single_resolver_preserves_configured_dot_sni_label() {
-        let url = NameServerUrl::parse("tls://8.8.8.8:853#dns.google").unwrap();
+        let url = NameServerUrl::parse("tls://8.8.8.8:853#sni=dns.google").unwrap();
         let resolved = HashMap::new();
 
         let client = Resolver::build_single_resolver(&url, &resolved);
 
-        assert_eq!(client.upstream_label(), "tls://8.8.8.8#dns.google");
+        assert_eq!(client.upstream_label(), "tls://8.8.8.8#sni=dns.google");
     }
 
     #[cfg(feature = "encrypted")]
     #[test]
     fn build_single_resolver_preserves_configured_doh_label() {
-        let url = NameServerUrl::parse("https://1.1.1.1/dns-query#cloudflare-dns.com").unwrap();
+        let url = NameServerUrl::parse("https://1.1.1.1/dns-query#sni=cloudflare-dns.com").unwrap();
         let resolved = HashMap::new();
 
         let client = Resolver::build_single_resolver(&url, &resolved);
 
         assert_eq!(
             client.upstream_label(),
-            "https://1.1.1.1/dns-query#cloudflare-dns.com"
+            "https://1.1.1.1/dns-query#sni=cloudflare-dns.com"
         );
     }
 
@@ -3676,8 +3673,8 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_ip_literal_shortcircuits() {
         let main = vec![
-            NameServerUrl::parse("tls://8.8.8.8:853#dns.google").unwrap(),
-            NameServerUrl::parse("https://1.1.1.1/dns-query#cloudflare-dns.com").unwrap(),
+            NameServerUrl::parse("tls://8.8.8.8:853#sni=dns.google").unwrap(),
+            NameServerUrl::parse("https://1.1.1.1/dns-query#sni=cloudflare-dns.com").unwrap(),
         ];
         let hosts = DomainTrie::new();
         let result = Resolver::new_with_bootstrap(
@@ -3752,7 +3749,7 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[tokio::test]
     async fn bootstrap_accepts_encrypted_ip_literal_default_ns() {
-        let default_ns = vec![NameServerUrl::parse("tls://8.8.8.8:853#dns.google").unwrap()];
+        let default_ns = vec![NameServerUrl::parse("tls://8.8.8.8:853#sni=dns.google").unwrap()];
         let hosts = DomainTrie::new();
         let result = Resolver::new_with_bootstrap(
             vec![],
@@ -3804,7 +3801,7 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_accepts_https_ip_literal_default_ns() {
         let default_ns =
-            vec![NameServerUrl::parse("https://1.1.1.1/dns-query#cloudflare-dns.com").unwrap()];
+            vec![NameServerUrl::parse("https://1.1.1.1/dns-query#sni=cloudflare-dns.com").unwrap()];
         let hosts = DomainTrie::new();
         let result = Resolver::new_with_bootstrap(
             vec![],
@@ -3829,7 +3826,7 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_accepts_tcp_in_default_ns() {
         let default_ns = vec![NameServerUrl::parse("tcp://8.8.8.8:53").unwrap()];
-        let main = vec![NameServerUrl::parse("tls://8.8.8.8:853#dns.google").unwrap()];
+        let main = vec![NameServerUrl::parse("tls://8.8.8.8:853#sni=dns.google").unwrap()];
         let hosts = DomainTrie::new();
         let result = Resolver::new_with_bootstrap(
             main,
@@ -3878,7 +3875,7 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[tokio::test]
     async fn bootstrap_ok_encrypted_ip_literal_empty_default_ns() {
-        let main = vec![NameServerUrl::parse("tls://8.8.8.8:853#dns.google").unwrap()];
+        let main = vec![NameServerUrl::parse("tls://8.8.8.8:853#sni=dns.google").unwrap()];
         let hosts = DomainTrie::new();
         let result = Resolver::new_with_bootstrap(
             main,
@@ -3919,6 +3916,33 @@ mod tests {
         assert!(
             matches!(result, Ok(()) | Err(BootstrapError::CannotResolve { .. })),
             "expected Ok or CannotResolve (offline), got: {result:?}"
+        );
+    }
+
+    /// A `system` nameserver names no host, so it needs no bootstrap and no
+    /// `default-nameserver`: a config whose only upstream is `system` must
+    /// build on a host that configures neither.
+    #[tokio::test]
+    async fn system_nameserver_builds_without_bootstrap() {
+        let resolver = Resolver::new_with_bootstrap(
+            vec![NameServerUrl::System],
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("`system` has no hostname to bootstrap");
+        let main = resolver.main_nameservers();
+        assert_eq!(main.len(), 1, "`system` is one upstream, not a frozen list");
+        assert_eq!(
+            main[0].upstream_label(),
+            "system",
+            "the API must report the config's own spelling, not whatever the OS named at build time"
         );
     }
 
@@ -4811,20 +4835,38 @@ mod tests {
                 resolver.resolve_ips("node.test").await.unwrap(),
                 Some(vec![pinned])
             );
-            // …and a miss goes to the system resolver, completing in
-            // bounded time — `.invalid` NXDOMAINs (an `Err`) or answers
-            // empty, but never fabricates an address list.
+            // …and a miss goes to the system resolver, completing in bounded
+            // time. What the OS answers for `.invalid` is the OS's business —
+            // a live VPN hands out fake IPs and some resolvers invent one —
+            // so the fence's own contract is what this asserts: the system
+            // verdict passes through unchanged (same address set, subject to
+            // the `ipv6` gate), never the upstream pipeline's.
+            let os_verdict = tokio::net::lookup_host(("unresolvable.invalid", 0u16))
+                .await
+                .map(|addrs| {
+                    let mut ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
+                    ips.sort();
+                    ips.dedup();
+                    ips
+                });
             let miss = tokio::time::timeout(
                 Duration::from_secs(15),
                 resolver.resolve_ips("unresolvable.invalid"),
             )
             .await
             .expect("fenced miss must complete, not deadlock");
-            assert!(
-                matches!(miss, Ok(None) | Err(_)),
-                "fenced miss must surface the system resolver's verdict \
-                 (empty answer or lookup failure), got {miss:?}"
-            );
+            match (os_verdict, miss) {
+                (Ok(ips), Ok(got)) => assert_eq!(
+                    got,
+                    resolver.filter_enabled_ips(&ips),
+                    "the fenced fallback must return the system resolver's verdict"
+                ),
+                // An OS failure is surfaced as an error, not swallowed.
+                (Err(_), Err(_)) => {}
+                (expected, got) => {
+                    panic!("fenced miss must mirror the system resolver: {expected:?} vs {got:?}")
+                }
+            }
         });
         tokio::time::timeout(Duration::from_secs(20), scoped)
             .await

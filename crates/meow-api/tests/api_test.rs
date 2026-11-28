@@ -893,6 +893,63 @@ async fn patch_configs_invalid_mode() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// `find-process-mode` is mutable over the API as it is upstream: a patch
+/// is validated (an unknown name is a 400, mihomo's "invalid find process
+/// mode"), committed to the config text, applied to the running engine, and
+/// reported back by `GET /configs`.
+#[tokio::test]
+async fn patch_configs_find_process_mode_round_trips_and_validates() {
+    async fn reported(state: &Arc<AppState>) -> serde_json::Value {
+        body_json(
+            create_router(Arc::clone(state))
+                .oneshot(
+                    Request::get("/configs")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+
+    let _turn = PROCESS_MODE.lock().await;
+    let _mode = RestoreMode;
+    let state = test_state_default();
+    assert_eq!(
+        reported(&state).await["find-process-mode"],
+        "strict",
+        "GET reports the mode that runs"
+    );
+
+    let resp = patch_configs(&state, serde_json::json!({"find-process-mode": "off"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        meow_common::find_process_mode(),
+        meow_common::FindProcessMode::Off,
+        "the patch is applied, not only stored"
+    );
+    assert_eq!(reported(&state).await["find-process-mode"], "off");
+    assert_eq!(
+        state.raw_config.read().find_process_mode.as_deref(),
+        Some("off"),
+        "and committed to the config text"
+    );
+
+    let resp = patch_configs(&state, serde_json::json!({"find-process-mode": "bogus"})).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        meow_common::find_process_mode(),
+        meow_common::FindProcessMode::Off,
+        "a rejected patch changes nothing"
+    );
+    assert_eq!(
+        state.raw_config.read().find_process_mode.as_deref(),
+        Some("off"),
+        "nor the committed text"
+    );
+}
+
 #[tokio::test]
 async fn get_traffic() {
     let state = test_state_default();
@@ -4943,6 +5000,11 @@ async fn get_connections_entry_has_camel_case_shape() {
     assert_eq!(metadata["destinationPort"], 80);
     assert_eq!(metadata["network"], "tcp");
     assert_eq!(metadata["type"], "Http");
+    // The app fields ride along even when no owner is known, under mihomo's
+    // camelCase spelling.
+    assert_eq!(metadata["process"], serde_json::json!(""));
+    assert_eq!(metadata["processPath"], serde_json::json!(""));
+    assert!(metadata["uid"].is_null());
     assert!(
         conn.get("rule_payload").is_none(),
         "snake_case key must not appear"
@@ -4994,6 +5056,359 @@ async fn get_connections_metadata_always_carries_dscp() {
     };
     assert_eq!(dscp_of(unmarked), serde_json::json!(0), "no DSCP is 0");
     assert_eq!(dscp_of(marked), serde_json::json!(46));
+}
+
+/// `/connections` always carries the three app fields, empty when no owner
+/// is known: panels read `metadata.process || ''`, and a missing key is a
+/// needless difference from mihomo.
+#[tokio::test]
+async fn get_connections_metadata_always_carries_the_app_fields() {
+    use meow_common::Metadata;
+    let state = test_state_default();
+    state.tunnel.statistics().track_connection(
+        Metadata {
+            host: "no-owner.example".into(),
+            dst_port: 443,
+            // No source socket to look up: a client of another host, behind
+            // a gateway listener.
+            src_ip: Some("192.0.2.7".parse().unwrap()),
+            src_port: 50_000,
+            ..Default::default()
+        },
+        smol_str::SmolStr::new_static("MATCH"),
+        smol_str::SmolStr::default(),
+        smallvec![Arc::from("DIRECT")],
+    );
+
+    let json = body_json(
+        create_router(Arc::clone(&state))
+            .oneshot(
+                Request::get("/connections")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let metadata = &json["connections"].as_array().unwrap()[0]["metadata"];
+    for key in ["process", "processPath"] {
+        assert_eq!(
+            metadata[key],
+            serde_json::json!(""),
+            "{key} present and empty"
+        );
+    }
+    assert_eq!(
+        metadata["uid"],
+        serde_json::Value::Null,
+        "uid present and null"
+    );
+    assert_eq!(
+        metadata["sourcePort"], 50_000,
+        "the client endpoint stays as the listener saw it"
+    );
+}
+
+/// `find-process-mode` is one process-wide switch, so the tests below — the
+/// only ones in this binary that read or move it — take turns. The lock is
+/// asynchronous because they hold it across polls: a blocking one would
+/// park a whole Tokio worker on a sibling test.
+static PROCESS_MODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Puts mihomo's default back for whatever runs next in this binary.
+struct RestoreMode;
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        meow_common::set_find_process_mode(meow_common::FindProcessMode::Strict);
+    }
+}
+
+/// Poll `GET /connections` for `id` until its owner is named, or the
+/// deadline passes. The entry is registered before the dial so an early
+/// snapshot legitimately shows no app; what must not happen is that it
+/// never arrives. Returns the entry's metadata and how long the wait was.
+async fn connection_once_named(
+    state: &Arc<AppState>,
+    id: uuid::Uuid,
+) -> (serde_json::Value, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(20);
+    loop {
+        let json = body_json(
+            create_router(Arc::clone(state))
+                .oneshot(
+                    Request::get("/connections")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let entry = json["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|conn| conn["id"] == id.to_string())
+            .expect("the flow is still listed");
+        if !entry["metadata"]["process"].as_str().unwrap().is_empty() {
+            return (entry["metadata"].clone(), started.elapsed());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no owner ever published for {id}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// The owner of a flow this process opened is named in `/connections`, with
+/// the traffic ledger off: `process` is the executable's basename,
+/// `processPath` its undecorated full path, and the client endpoint the
+/// lookup depends on is reported unchanged.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    ignore = "the platform socket scan is Linux/macOS only; the Windows path is GetExtended*Table"
+)]
+#[tokio::test]
+async fn connections_report_the_process_that_opened_the_flow() {
+    let _turn = PROCESS_MODE.lock().await;
+    let _mode = RestoreMode;
+    // api_test builds meow-common without `cfg(test)`, so its Linux
+    // socket-table snapshot would be live and could miss this fresh socket.
+    meow_common::disable_socket_table_cache();
+    let state = test_state(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let (client, _remote, _task) = live_connection(&state).await;
+    let id = state.tunnel.statistics().active_connections()[0].id;
+
+    let (metadata, waited) = connection_once_named(&state, id).await;
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "dashboards tick every second: {waited:?} to name the owner is too late"
+    );
+    let exe = std::env::current_exe().unwrap();
+    let basename = exe.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(metadata["process"], basename.as_str(), "the basename");
+    let path = metadata["processPath"].as_str().unwrap();
+    assert_eq!(path, exe.to_string_lossy(), "the full path, undecorated");
+    assert!(
+        !path.contains(" ("),
+        "no ` (user)` suffix, which would split one binary into several rows"
+    );
+    assert!(
+        std::path::Path::new(path).is_file(),
+        "{path} round-trips to a real executable"
+    );
+    let source = client.local_addr().unwrap();
+    assert_eq!(metadata["sourceIP"], source.ip().to_string());
+    assert_eq!(metadata["sourcePort"], source.port());
+}
+
+/// `GET /connections/{id}` agrees with the live entry after the flow
+/// closed — for the flows that record notes, the only ones the closed view
+/// keeps.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    ignore = "the platform socket scan is Linux/macOS only; the Windows path is GetExtended*Table"
+)]
+#[tokio::test]
+async fn closed_connection_keeps_the_process_it_was_reported_under() {
+    let _turn = PROCESS_MODE.lock().await;
+    let _mode = RestoreMode;
+    meow_common::disable_socket_table_cache();
+    let state = test_state(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    // Notes are what keep a closed flow readable at `GET /connections/{id}`.
+    state.tunnel.set_connection_notes(true);
+    let (_client, _remote, _task) = live_connection(&state).await;
+    let id = state.tunnel.statistics().active_connections()[0].id;
+    let (live, _) = connection_once_named(&state, id).await;
+
+    let status = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/connections/{id}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let detail = body_json(
+        create_router(state)
+            .oneshot(
+                Request::get(format!("/connections/{id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(detail["closed"].as_bool().unwrap());
+    assert_eq!(
+        detail["metadata"]["process"], live["process"],
+        "the closed view names the same app"
+    );
+    assert_eq!(
+        detail["metadata"]["processPath"], live["processPath"],
+        "and the same path"
+    );
+}
+
+/// A flow closed while its owner is still being looked up: the deletion and
+/// the late answer must not panic, re-list the flow, or leave `GET
+/// /connections/{id}` disagreeing with itself.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    ignore = "the platform socket scan is Linux/macOS only; the Windows path is GetExtended*Table"
+)]
+#[tokio::test]
+async fn closing_a_flow_before_its_owner_lands_is_silent() {
+    let _turn = PROCESS_MODE.lock().await;
+    let _mode = RestoreMode;
+    meow_common::disable_socket_table_cache();
+    let state = test_state(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    state.tunnel.set_connection_notes(true);
+    let (_client, _remote, _task) = live_connection(&state).await;
+    let id = state.tunnel.statistics().active_connections()[0].id;
+
+    let router = create_router(Arc::clone(&state));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/connections/{id}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // Give the lookup thread time to answer after the close, then check
+    // both views: the live list never re-lists it, and the closed one names
+    // either no app or the right one — never anything else.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let listed = body_json(
+        create_router(Arc::clone(&state))
+            .oneshot(
+                Request::get("/connections")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        listed["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|conn| conn["id"] != id.to_string()),
+        "a closed flow is not resurrected"
+    );
+    let exe = std::env::current_exe().unwrap();
+    let basename = exe.file_name().unwrap().to_string_lossy().into_owned();
+    let detail = body_json(
+        create_router(state)
+            .oneshot(
+                Request::get(format!("/connections/{id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let process = detail["metadata"]["process"].as_str().unwrap();
+    assert!(
+        process.is_empty() || process == basename,
+        "either no app yet or the real one, got {process:?}"
+    );
+}
+
+/// `find-process-mode: off`: no eager scan, so the app fields stay empty.
+/// PROCESS-* rules are unaffected — they still enrich what they match
+/// against — and so is the ledger's shape, which simply names no app.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    ignore = "the platform socket scan is Linux/macOS only; the Windows path is GetExtended*Table"
+)]
+#[tokio::test]
+async fn find_process_mode_off_keeps_the_app_fields_empty() {
+    let _turn = PROCESS_MODE.lock().await;
+    let _mode = RestoreMode;
+    meow_common::disable_socket_table_cache();
+    meow_common::set_find_process_mode(meow_common::FindProcessMode::Off);
+    let state = test_state(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let (_client, _remote, _task) = live_connection(&state).await;
+    let id = state.tunnel.statistics().active_connections()[0].id;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let json = body_json(
+            create_router(Arc::clone(&state))
+                .oneshot(
+                    Request::get("/connections")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let entry = json["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|conn| conn["id"] == id.to_string())
+            .expect("the flow is still listed");
+        assert_eq!(
+            entry["metadata"]["process"],
+            serde_json::json!(""),
+            "off names no app"
+        );
+        assert_eq!(
+            entry["metadata"]["processPath"],
+            serde_json::json!(""),
+            "off names no path"
+        );
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // `GET /configs` reports the mode as it runs.
+    let configs = body_json(
+        create_router(state)
+            .oneshot(
+                Request::get("/configs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(configs["find-process-mode"], "off");
 }
 
 /// `format` in `GET /providers/rules` is mihomo's name for the format a
@@ -5078,6 +5493,9 @@ async fn rule_provider_format_uses_mihomo_names() {
 }
 
 // Exercise actual sockets: an empty statistics map alone cannot prove closure.
+// The flow is reported as coming from the test process's own client socket,
+// so a platform process lookup can name its owner (see the `/connections`
+// app-field tests).
 async fn live_connection(
     state: &Arc<AppState>,
 ) -> (
@@ -5093,6 +5511,7 @@ async fn live_connection(
     let mut client = TcpStream::connect(inbound.local_addr().unwrap())
         .await
         .unwrap();
+    let src = client.local_addr().unwrap();
     let (server, _) = inbound.accept().await.unwrap();
     let inner = Arc::clone(state.tunnel.inner());
     let task = tokio::spawn(async move {
@@ -5100,6 +5519,9 @@ async fn live_connection(
             &inner,
             Box::new(server),
             meow_common::Metadata {
+                conn_type: meow_common::ConnType::Http,
+                src_ip: Some(src.ip()),
+                src_port: src.port(),
                 dst_ip: Some(dst.ip()),
                 dst_port: dst.port(),
                 ..Default::default()

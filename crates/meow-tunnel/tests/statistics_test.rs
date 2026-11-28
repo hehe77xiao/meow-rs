@@ -29,7 +29,7 @@ fn test_statistics_new_and_default_start_zeroed() {
 
 #[test]
 fn test_add_upload_and_download_accumulate_independently() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
 
     stats.add_upload(100);
     stats.add_download(500);
@@ -44,7 +44,7 @@ fn test_add_upload_and_download_accumulate_independently() {
 
 #[test]
 fn test_traffic_snapshot_rolls_rates_per_sample() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     stats.add_upload(100);
     stats.add_download(200);
 
@@ -65,7 +65,7 @@ fn test_traffic_snapshot_totals_consistent_with_rates() {
     // Issue #338: all four values come from the same sampling tick — traffic
     // written after the tick must not leak into the snapshot until the next
     // sample, so rates and totals stay mutually consistent.
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     stats.add_upload(100);
     stats.sample_traffic();
 
@@ -82,7 +82,7 @@ fn test_traffic_totals_derived_from_rates() {
     // Issue #340: snapshot totals are accumulated from the sampled rates, so
     // `total_n - total_{n-1} == rate_n` exactly and a snapshot can never show
     // a rate that outruns its total.
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let mut expected_total = 0;
     for chunk in [7i64, 1024, 0, 3] {
         stats.add_upload(chunk);
@@ -151,7 +151,7 @@ fn test_traffic_snapshot_invariants_under_concurrency() {
 
 #[test]
 fn test_track_connection() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let metadata = Metadata::default();
 
     let id = stats.track_connection(
@@ -172,7 +172,7 @@ fn test_track_connection() {
 
 #[test]
 fn test_close_connection() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let metadata = Metadata::default();
 
     let id = stats.track_connection(
@@ -189,7 +189,7 @@ fn test_close_connection() {
 
 #[test]
 fn test_close_nonexistent_connection() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     // Should not panic
     stats.close_connection(uuid::Uuid::nil());
     assert!(stats.active_connections().is_empty());
@@ -197,7 +197,7 @@ fn test_close_nonexistent_connection() {
 
 #[test]
 fn test_multiple_connections() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
 
     let id1 = stats.track_connection(
         Metadata::default(),
@@ -233,7 +233,7 @@ fn test_multiple_connections() {
 
 #[test]
 fn test_connection_unique_ids() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let id1 = stats.track_connection(
         Metadata::default(),
         smol_str::SmolStr::new_static("MATCH"),
@@ -251,7 +251,7 @@ fn test_connection_unique_ids() {
 
 #[test]
 fn test_connection_has_start_time() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let _id = stats.track_connection(
         Metadata::default(),
         smol_str::SmolStr::new_static("MATCH"),
@@ -272,7 +272,7 @@ fn test_connection_has_start_time() {
 
 #[test]
 fn test_connection_chains() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let _id = stats.track_connection(
         Metadata::default(),
         smol_str::SmolStr::new_static("DOMAIN"),
@@ -290,7 +290,7 @@ fn test_connection_chains() {
 /// that proxy keeps the bytes after the connection closes.
 #[test]
 fn test_proxy_traffic_counts_the_leaf_and_outlives_the_connection() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let track = |chains| {
         let id = stats.track_connection(Metadata::default(), "MATCH".into(), "".into(), chains);
         (id, stats.connection_counters(id).unwrap())
@@ -328,7 +328,7 @@ fn test_proxy_traffic_counts_the_leaf_and_outlives_the_connection() {
 
 #[test]
 fn test_proxy_counters_are_shared_per_proxy() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     let a = stats.proxy_counters("DIRECT").unwrap();
     let b = stats.proxy_counters("DIRECT").unwrap();
     assert!(Arc::ptr_eq(&a, &b));
@@ -342,7 +342,7 @@ fn test_proxy_counters_are_shared_per_proxy() {
 /// Headless keeps the totals and nothing per proxy.
 #[test]
 fn test_headless_keeps_no_proxy_traffic() {
-    let stats = Statistics::new();
+    let stats = Arc::new(Statistics::new());
     stats.set_headless();
     assert!(stats.proxy_counters("DIRECT").is_none());
     stats.record_packet_upload(None, 9);
